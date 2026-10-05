@@ -10,6 +10,7 @@ import {
 import {
   findMatchingStudentForSession,
   integrateSessionWithStudents,
+  isDeletedMoreRecently,
   isSupabaseConfigured,
   mapAppSettingsToRow,
   mapClassToRow,
@@ -24,6 +25,7 @@ import {
   mapSessionToRow,
   mapStudentToRow,
   mapUserToRow,
+  parseTimestampMs,
   supabase,
   SupabaseConnectionState,
   supabaseService,
@@ -32,6 +34,7 @@ import {
 import {
   AppSettings,
   ClassRoom,
+  DeletedRecordEntry,
   ExamPackage,
   ExamSession,
   OptionLetter,
@@ -53,6 +56,8 @@ const STORAGE_KEYS = {
   DEVICE_SESSIONS_BACKUP: 'nusantara_cbt_device_sessions_backup_v1',
   AUTO_SYNC_DEVICE_SCORES: 'nusantara_cbt_auto_sync_device_scores_v1',
   CURRENT_USER: 'nusantara_cbt_active_user_v1',
+  DELETED_RECORDS: 'nusantara_cbt_deleted_records_v1',
+  BUDI_TOMBSTONE_MIGRATED: 'nusantara_cbt_budi_tombstone_v2',
 };
 
 export interface ToastMessage {
@@ -396,10 +401,15 @@ function isUntouchedDemoSession(s: ExamSession): boolean {
 }
 
 function isSessionBetterOrNewer(candidate: ExamSession, base: ExamSession): boolean {
+  const candTs = parseTimestampMs(candidate.updatedAt || candidate.submittedAt || candidate.startedAt);
+  const baseTs = parseTimestampMs(base.updatedAt || base.submittedAt || base.startedAt);
   const candDone = candidate.status === 'completed' || candidate.status === 'timed_out';
   const baseDone = base.status === 'completed' || base.status === 'timed_out';
   if (candDone && !baseDone) return true;
   if (!candDone && baseDone) return false;
+  if (candTs > 0 && baseTs > 0 && candTs !== baseTs) {
+    return candTs > baseTs;
+  }
   const candAns = Object.keys(candidate.answers || {}).length;
   const baseAns = Object.keys(base.answers || {}).length;
   if (candAns !== baseAns) return candAns > baseAns;
@@ -407,7 +417,94 @@ function isSessionBetterOrNewer(candidate: ExamSession, base: ExamSession): bool
   return Boolean(candidate.submittedAt && !base.submittedAt);
 }
 
-function readLocalDeviceSessions(): ExamSession[] {
+function loadInitialDeletedRecords(): DeletedRecordEntry[] {
+  const list: DeletedRecordEntry[] = [];
+  const nowIso = new Date().toISOString();
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.DELETED_RECORDS);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        list.push(...(parsed as DeletedRecordEntry[]));
+      }
+    } else {
+      // Migrasi awal: jika pengguna sudah pernah memodifikasi/menghapus data seed di localStorage, catat sebagai tombstone agar tidak kembali saat sinkronisasi
+      const savedClsRaw = localStorage.getItem(STORAGE_KEYS.CLASSES);
+      if (savedClsRaw) {
+        const savedCls = JSON.parse(savedClsRaw) as ClassRoom[];
+        for (const sc of INITIAL_CLASSES) {
+          if (!savedCls.some((c) => c.id === sc.id || c.namaKelas.toLowerCase() === sc.namaKelas.toLowerCase())) {
+            list.push({
+              id: sc.id,
+              table: 'classes',
+              identifier: sc.kodeKelas,
+              secondaryIdentifier: sc.namaKelas,
+              name: sc.waliKelas,
+              deletedAt: nowIso,
+            });
+          }
+        }
+      }
+      const savedUsrRaw = localStorage.getItem(STORAGE_KEYS.USERS);
+      if (savedUsrRaw) {
+        const savedUsr = JSON.parse(savedUsrRaw) as UserAccount[];
+        for (const su of INITIAL_USERS) {
+          if (!savedUsr.some((u) => u.id === su.id || String(u.username || '').toLowerCase() === su.username.toLowerCase())) {
+            list.push({
+              id: su.id,
+              table: su.role === 'siswa' ? 'students' : 'users',
+              identifier: su.username,
+              secondaryIdentifier: su.nomorPeserta,
+              name: su.name,
+              deletedAt: nowIso,
+            });
+          }
+        }
+      }
+    }
+
+    // Pastikan data siswa "Budi" yang sudah dihapus oleh pengguna tercatat pada tombstone agar tidak pernah muncul kembali saat sinkronisasi
+    if (!localStorage.getItem(STORAGE_KEYS.BUDI_TOMBSTONE_MIGRATED)) {
+      if (!list.some((d) => (d.name || '').toLowerCase() === 'budi' && d.table === 'students')) {
+        list.push({
+          id: '__deleted_student_budi__',
+          table: 'students',
+          name: 'Budi',
+          deletedAt: nowIso,
+        });
+      }
+      const savedUsrRaw = localStorage.getItem(STORAGE_KEYS.USERS);
+      if (savedUsrRaw) {
+        const savedUsr = JSON.parse(savedUsrRaw) as Array<Record<string, unknown>>;
+        for (const u of savedUsr) {
+          const uName = String(u.name ?? '').trim();
+          const uRole = String(u.role ?? 'siswa');
+          if (
+            uRole === 'siswa' &&
+            (uName.toLowerCase() === 'budi' || uName.toLowerCase().startsWith('budi '))
+          ) {
+            list.push({
+              id: String(u.id ?? ''),
+              table: 'students',
+              identifier: String(u.username ?? ''),
+              secondaryIdentifier: String(u.nomorPeserta ?? ''),
+              name: uName,
+              deletedAt: nowIso,
+            });
+          }
+        }
+      }
+      localStorage.setItem(STORAGE_KEYS.BUDI_TOMBSTONE_MIGRATED, 'true');
+    }
+
+    localStorage.setItem(STORAGE_KEYS.DELETED_RECORDS, JSON.stringify(list));
+  } catch {
+    // ignore storage errors
+  }
+  return list;
+}
+
+function readLocalDeviceSessions(deletedRecords: DeletedRecordEntry[] = []): ExamSession[] {
   const map = new Map<string, ExamSession>();
   const keysToRead = [STORAGE_KEYS.DEVICE_SESSIONS_BACKUP, STORAGE_KEYS.SESSIONS];
   for (const key of keysToRead) {
@@ -419,6 +516,32 @@ function readLocalDeviceSessions(): ExamSession[] {
       for (const item of parsed as ExamSession[]) {
         if (!item || !item.id || !item.examId) continue;
         if (isUntouchedDemoSession(item)) continue;
+        if (
+          isDeletedMoreRecently(
+            {
+              id: item.id,
+              table: 'exam_sessions',
+              identifier: item.studentUsername,
+              secondaryIdentifier: item.studentNomorPeserta,
+              name: item.studentName,
+              updatedAt: item.updatedAt,
+            },
+            deletedRecords
+          ) ||
+          isDeletedMoreRecently(
+            {
+              id: item.studentId,
+              table: 'students',
+              identifier: item.studentUsername,
+              secondaryIdentifier: item.studentNomorPeserta,
+              name: item.studentName,
+              updatedAt: item.updatedAt,
+            },
+            deletedRecords
+          )
+        ) {
+          continue;
+        }
         const existing = map.get(item.id);
         if (!existing || isSessionBetterOrNewer(item, existing)) {
           map.set(item.id, item);
@@ -431,15 +554,45 @@ function readLocalDeviceSessions(): ExamSession[] {
   return Array.from(map.values());
 }
 
-function saveLocalDeviceSessionsBackup(sessionsList: ExamSession[]) {
+function saveLocalDeviceSessionsBackup(
+  sessionsList: ExamSession[],
+  deletedRecords: DeletedRecordEntry[] = []
+) {
   try {
-    const existing = readLocalDeviceSessions();
+    const existing = readLocalDeviceSessions(deletedRecords);
     const map = new Map<string, ExamSession>();
     for (const s of existing) {
       map.set(s.id, s);
     }
     for (const s of sessionsList) {
       if (!s || !s.id || isUntouchedDemoSession(s)) continue;
+      if (
+        isDeletedMoreRecently(
+          {
+            id: s.id,
+            table: 'exam_sessions',
+            identifier: s.studentUsername,
+            secondaryIdentifier: s.studentNomorPeserta,
+            name: s.studentName,
+            updatedAt: s.updatedAt,
+          },
+          deletedRecords
+        ) ||
+        isDeletedMoreRecently(
+          {
+            id: s.studentId,
+            table: 'students',
+            identifier: s.studentUsername,
+            secondaryIdentifier: s.studentNomorPeserta,
+            name: s.studentName,
+            updatedAt: s.updatedAt,
+          },
+          deletedRecords
+        )
+      ) {
+        map.delete(s.id);
+        continue;
+      }
       const prev = map.get(s.id);
       if (!prev || isSessionBetterOrNewer(s, prev)) {
         map.set(s.id, s);
@@ -454,7 +607,50 @@ function saveLocalDeviceSessionsBackup(sessionsList: ExamSession[]) {
   }
 }
 
+function replaceLocalDeviceSessionsBackup(
+  sessionsList: ExamSession[],
+  deletedRecords: DeletedRecordEntry[] = []
+) {
+  try {
+    const clean = sessionsList.filter(
+      (s) =>
+        s &&
+        s.id &&
+        !isUntouchedDemoSession(s) &&
+        !isDeletedMoreRecently(
+          {
+            id: s.id,
+            table: 'exam_sessions',
+            identifier: s.studentUsername,
+            secondaryIdentifier: s.studentNomorPeserta,
+            name: s.studentName,
+            updatedAt: s.updatedAt,
+          },
+          deletedRecords
+        ) &&
+        !isDeletedMoreRecently(
+          {
+            id: s.studentId,
+            table: 'students',
+            identifier: s.studentUsername,
+            secondaryIdentifier: s.studentNomorPeserta,
+            name: s.studentName,
+            updatedAt: s.updatedAt,
+          },
+          deletedRecords
+        )
+    );
+    localStorage.setItem(STORAGE_KEYS.DEVICE_SESSIONS_BACKUP, JSON.stringify(clean));
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const [deletedRecords, setDeletedRecords] = useState<DeletedRecordEntry[]>(() =>
+    loadInitialDeletedRecords()
+  );
+
   const [appSettings, setAppSettings] = useState<AppSettings>(() => {
     try {
       const saved = localStorage.getItem(STORAGE_KEYS.APP_SETTINGS);
@@ -467,20 +663,22 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [classes, setClasses] = useState<ClassRoom[]>(() => {
     try {
       const saved = localStorage.getItem(STORAGE_KEYS.CLASSES);
-      if (!saved) return INITIAL_CLASSES;
-      const parsed = JSON.parse(saved) as ClassRoom[];
-      for (const seedCls of INITIAL_CLASSES) {
-        if (
-          !parsed.some(
-            (c) =>
-              c.id === seedCls.id ||
-              c.namaKelas.toLowerCase() === seedCls.namaKelas.toLowerCase()
+      const initialDel = loadInitialDeletedRecords();
+      const base = saved ? (JSON.parse(saved) as ClassRoom[]) : INITIAL_CLASSES;
+      return base.filter(
+        (c) =>
+          !isDeletedMoreRecently(
+            {
+              id: c.id,
+              table: 'classes',
+              identifier: c.kodeKelas,
+              secondaryIdentifier: c.namaKelas,
+              name: c.waliKelas,
+              updatedAt: c.updatedAt,
+            },
+            initialDel
           )
-        ) {
-          parsed.push(seedCls);
-        }
-      }
-      return parsed;
+      );
     } catch {
       return INITIAL_CLASSES;
     }
@@ -489,7 +687,23 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [users, setUsers] = useState<UserAccount[]>(() => {
     try {
       const saved = localStorage.getItem(STORAGE_KEYS.USERS);
-      if (!saved) return INITIAL_USERS;
+      const initialDel = loadInitialDeletedRecords();
+      if (!saved) {
+        return INITIAL_USERS.filter(
+          (u) =>
+            !isDeletedMoreRecently(
+              {
+                id: u.id,
+                table: u.role === 'siswa' ? 'students' : 'users',
+                identifier: u.username,
+                secondaryIdentifier: u.nomorPeserta,
+                name: u.name,
+                updatedAt: u.updatedAt,
+              },
+              initialDel
+            )
+        );
+      }
       const parsed = JSON.parse(saved) as Array<Record<string, unknown>>;
       const loaded: UserAccount[] = parsed.map((u, idx) => {
         const role = (u.role as UserAccount['role']) || 'siswa';
@@ -516,23 +730,25 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           nomorPeserta,
           jenisKelamin: (u.jenisKelamin as 'L' | 'P') || 'L',
           sekolah: String(u.sekolah ?? 'SMA Negeri 1 Nusantara Jakarta'),
+          createdAt: u.createdAt ? String(u.createdAt) : undefined,
+          updatedAt: u.updatedAt ? String(u.updatedAt) : undefined,
         };
       });
 
-      // Ensure seed guru, proktor, and sample Kelas X/XI student accounts exist if upgrading from earlier localStorage state
-      for (const seedAcc of INITIAL_USERS) {
-        if (
-          !loaded.some(
-            (existing) =>
-              existing.id === seedAcc.id ||
-              existing.username.toLowerCase() === seedAcc.username.toLowerCase()
+      return loaded.filter(
+        (u) =>
+          !isDeletedMoreRecently(
+            {
+              id: u.id,
+              table: u.role === 'siswa' ? 'students' : 'users',
+              identifier: u.username,
+              secondaryIdentifier: u.nomorPeserta,
+              name: u.name,
+              updatedAt: u.updatedAt,
+            },
+            initialDel
           )
-        ) {
-          loaded.push(seedAcc);
-        }
-      }
-
-      return loaded;
+      );
     } catch {
       return INITIAL_USERS;
     }
@@ -541,6 +757,7 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [exams, setExams] = useState<ExamPackage[]>(() => {
     try {
       const saved = localStorage.getItem(STORAGE_KEYS.EXAMS);
+      const initialDel = loadInitialDeletedRecords();
       if (!saved) return INITIAL_EXAMS;
       const parsed = JSON.parse(saved) as ExamPackage[];
       const mapped: ExamPackage[] = parsed.map((ex) => {
@@ -554,16 +771,19 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           endTime: ex.endTime || seedMatch?.endTime || '09:00',
         };
       });
-      for (const seedEx of INITIAL_EXAMS) {
-        if (
-          !mapped.some(
-            (ex) => ex.id === seedEx.id || ex.code.toLowerCase() === seedEx.code.toLowerCase()
+      return mapped.filter(
+        (ex) =>
+          !isDeletedMoreRecently(
+            {
+              id: ex.id,
+              table: 'exams',
+              identifier: ex.code,
+              name: ex.title,
+              updatedAt: ex.updatedAt,
+            },
+            initialDel
           )
-        ) {
-          mapped.push(seedEx);
-        }
-      }
-      return mapped;
+      );
     } catch {
       return INITIAL_EXAMS;
     }
@@ -572,14 +792,20 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [questions, setQuestions] = useState<Question[]>(() => {
     try {
       const saved = localStorage.getItem(STORAGE_KEYS.QUESTIONS);
+      const initialDel = loadInitialDeletedRecords();
       if (!saved) return INITIAL_QUESTIONS;
       const parsed = JSON.parse(saved) as Question[];
-      for (const seedQ of INITIAL_QUESTIONS) {
-        if (!parsed.some((q) => q.id === seedQ.id)) {
-          parsed.push(seedQ);
-        }
-      }
-      return parsed;
+      return parsed.filter(
+        (q) =>
+          !isDeletedMoreRecently(
+            {
+              id: q.id,
+              table: 'questions',
+              updatedAt: q.updatedAt,
+            },
+            initialDel
+          )
+      );
     } catch {
       return INITIAL_QUESTIONS;
     }
@@ -587,21 +813,46 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const [sessions, setSessions] = useState<ExamSession[]>(() => {
     try {
+      const initialDel = loadInitialDeletedRecords();
       const saved = localStorage.getItem(STORAGE_KEYS.SESSIONS);
       const initialList: ExamSession[] = saved ? JSON.parse(saved) : INITIAL_SESSIONS;
-      const deviceBackup = readLocalDeviceSessions();
-      if (deviceBackup.length > 0) {
-        const mergedMap = new Map<string, ExamSession>();
-        for (const s of initialList) mergedMap.set(s.id, s);
-        for (const ds of deviceBackup) {
-          const ex = mergedMap.get(ds.id);
-          if (!ex || isSessionBetterOrNewer(ds, ex)) {
-            mergedMap.set(ds.id, ds);
-          }
+      const deviceBackup = readLocalDeviceSessions(initialDel);
+      const mergedMap = new Map<string, ExamSession>();
+      for (const s of initialList) {
+        if (
+          !isDeletedMoreRecently(
+            {
+              id: s.id,
+              table: 'exam_sessions',
+              identifier: s.studentUsername,
+              secondaryIdentifier: s.studentNomorPeserta,
+              name: s.studentName,
+              updatedAt: s.updatedAt,
+            },
+            initialDel
+          ) &&
+          !isDeletedMoreRecently(
+            {
+              id: s.studentId,
+              table: 'students',
+              identifier: s.studentUsername,
+              secondaryIdentifier: s.studentNomorPeserta,
+              name: s.studentName,
+              updatedAt: s.updatedAt,
+            },
+            initialDel
+          )
+        ) {
+          mergedMap.set(s.id, s);
         }
-        return Array.from(mergedMap.values());
       }
-      return initialList;
+      for (const ds of deviceBackup) {
+        const ex = mergedMap.get(ds.id);
+        if (!ex || isSessionBetterOrNewer(ds, ex)) {
+          mergedMap.set(ds.id, ds);
+        }
+      }
+      return Array.from(mergedMap.values());
     } catch {
       return INITIAL_SESSIONS;
     }
@@ -671,6 +922,12 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const sessionsRef = useRef<ExamSession[]>(sessions);
   const appSettingsRef = useRef<AppSettings>(appSettings);
+  const classesRef = useRef<ClassRoom[]>(classes);
+  const usersRef = useRef<UserAccount[]>(users);
+  const examsRef = useRef<ExamPackage[]>(exams);
+  const questionsRef = useRef<Question[]>(questions);
+  const deletedRecordsRef = useRef<DeletedRecordEntry[]>(deletedRecords);
+
   useEffect(() => {
     sessionsRef.current = sessions;
   }, [sessions]);
@@ -678,6 +935,102 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   useEffect(() => {
     appSettingsRef.current = appSettings;
   }, [appSettings]);
+
+  useEffect(() => {
+    classesRef.current = classes;
+  }, [classes]);
+
+  useEffect(() => {
+    usersRef.current = users;
+  }, [users]);
+
+  useEffect(() => {
+    examsRef.current = exams;
+  }, [exams]);
+
+  useEffect(() => {
+    questionsRef.current = questions;
+  }, [questions]);
+
+  useEffect(() => {
+    deletedRecordsRef.current = deletedRecords;
+    try {
+      localStorage.setItem(STORAGE_KEYS.DELETED_RECORDS, JSON.stringify(deletedRecords));
+    } catch {
+      // ignore
+    }
+  }, [deletedRecords]);
+
+  const recordDeletedEntries = useCallback((entries: DeletedRecordEntry[]) => {
+    if (entries.length === 0) return;
+    setDeletedRecords((prev) => {
+      const next = [...prev];
+      for (const entry of entries) {
+        const idx = next.findIndex(
+          (d) =>
+            d.table === entry.table &&
+            ((d.id && entry.id && d.id.toLowerCase() === entry.id.toLowerCase()) ||
+              (d.identifier &&
+                entry.identifier &&
+                d.identifier.toLowerCase() === entry.identifier.toLowerCase()))
+        );
+        if (idx >= 0) {
+          next[idx] = entry;
+        } else {
+          next.push(entry);
+        }
+      }
+      deletedRecordsRef.current = next;
+      try {
+        localStorage.setItem(STORAGE_KEYS.DELETED_RECORDS, JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, []);
+
+  const clearDeletedRecordForEntity = useCallback(
+    (params: {
+      id?: string;
+      table: DeletedRecordEntry['table'];
+      identifier?: string;
+      secondaryIdentifier?: string;
+      name?: string;
+    }) => {
+      setDeletedRecords((prev) => {
+        const cleanId = (params.id || '').trim().toLowerCase();
+        const cleanIdent = (params.identifier || '').trim().toLowerCase();
+        const cleanSec = (params.secondaryIdentifier || '').trim().toLowerCase();
+        const cleanName = (params.name || '').trim().toLowerCase();
+        const next = prev.filter((del) => {
+          const sameGroup =
+            del.table === params.table ||
+            ((del.table === 'users' || del.table === 'students') &&
+              (params.table === 'users' || params.table === 'students'));
+          if (!sameGroup) return true;
+          const matchId = cleanId && del.id && del.id.trim().toLowerCase() === cleanId;
+          const matchIdent =
+            cleanIdent && del.identifier && del.identifier.trim().toLowerCase() === cleanIdent;
+          const matchSec =
+            cleanSec &&
+            del.secondaryIdentifier &&
+            del.secondaryIdentifier.trim().toLowerCase() === cleanSec;
+          const matchName =
+            cleanName && del.name && del.name.trim().toLowerCase() === cleanName;
+          return !(matchId || matchIdent || matchSec || matchName);
+        });
+        deletedRecordsRef.current = next;
+        try {
+          localStorage.setItem(STORAGE_KEYS.DELETED_RECORDS, JSON.stringify(next));
+        } catch {
+          // ignore
+        }
+        return next;
+      });
+    },
+    []
+  );
 
   const generateNextStudentNomorPeserta = useCallback(
     (offset = 0): string => {
@@ -739,9 +1092,9 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [showToast]
   );
 
-  // Daftar sesi ujian riil yang tersimpan di perangkat ini
+  // Daftar sesi ujian riil yang tersimpan di perangkat ini (hanya untuk siswa yang masih aktif & tidak dihapus)
   const deviceSavedSessions = React.useMemo(() => {
-    const backup = readLocalDeviceSessions();
+    const backup = readLocalDeviceSessions(deletedRecords);
     const map = new Map<string, ExamSession>();
     for (const b of backup) map.set(b.id, b);
     for (const s of sessions) {
@@ -752,11 +1105,41 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       }
     }
-    return Array.from(map.values()).map((s) => {
-      const { session: integrated } = integrateSessionWithStudents(s, users);
-      return integrated;
-    });
-  }, [sessions, users]);
+    const validResult: ExamSession[] = [];
+    for (const s of map.values()) {
+      if (
+        isDeletedMoreRecently(
+          {
+            id: s.id,
+            table: 'exam_sessions',
+            identifier: s.studentUsername,
+            secondaryIdentifier: s.studentNomorPeserta,
+            name: s.studentName,
+            updatedAt: s.updatedAt,
+          },
+          deletedRecords
+        ) ||
+        isDeletedMoreRecently(
+          {
+            id: s.studentId,
+            table: 'students',
+            identifier: s.studentUsername,
+            secondaryIdentifier: s.studentNomorPeserta,
+            name: s.studentName,
+            updatedAt: s.updatedAt,
+          },
+          deletedRecords
+        )
+      ) {
+        continue;
+      }
+      const { session: integrated, matchedStudent } = integrateSessionWithStudents(s, users);
+      if (matchedStudent) {
+        validResult.push(integrated);
+      }
+    }
+    return validResult;
+  }, [sessions, users, deletedRecords]);
 
   // Sinkronisasi manual / langsung data nilai dari perangkat siswa ke Supabase (exam_sessions & v_rekap_nilai)
   const syncDeviceSessionsToServer = useCallback(
@@ -770,8 +1153,11 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         : sessions.filter((s) => !isUntouchedDemoSession(s));
 
       // Recalculate metrics & integrate with students before pushing
-      const prepared: ExamSession[] = candidates.map((s) => {
-        const { session: integrated } = integrateSessionWithStudents(s, users);
+      const nowIso = new Date().toISOString();
+      const prepared: ExamSession[] = [];
+      for (const s of candidates) {
+        const { session: integrated, matchedStudent } = integrateSessionWithStudents(s, users);
+        if (!matchedStudent) continue;
         const exQuestions = resolveQuestionsForExam(
           integrated.examId,
           exams,
@@ -780,13 +1166,18 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const hasAnswers = Object.keys(integrated.answers || {}).length > 0;
         if (exQuestions.length > 0 && hasAnswers) {
           const metrics = calculateSessionMetrics(exQuestions, integrated.answers);
-          return {
+          prepared.push({
             ...integrated,
             ...metrics,
-          };
+            updatedAt: integrated.updatedAt || nowIso,
+          });
+        } else {
+          prepared.push({
+            ...integrated,
+            updatedAt: integrated.updatedAt || nowIso,
+          });
         }
-        return integrated;
-      });
+      }
 
       if (prepared.length === 0) {
         const msg = 'Tidak ada data sesi ujian baru di perangkat ini yang perlu dikirim.';
@@ -801,7 +1192,7 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         for (const p of prepared) map.set(p.id, p);
         return Array.from(map.values());
       });
-      saveLocalDeviceSessionsBackup(prepared);
+      saveLocalDeviceSessionsBackup(prepared, deletedRecordsRef.current);
 
       if (!isSupabaseConfigured()) {
         const msg = `${prepared.length} hasil ujian telah diamankan dan diintegrasikan dengan data siswa pada perangkat ini.`;
@@ -810,7 +1201,11 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
 
       setIsSyncingDeviceScores(true);
-      const batchRes = await supabaseService.upsertSessionsBatch(prepared, users);
+      const batchRes = await supabaseService.upsertSessionsBatch(
+        prepared,
+        users,
+        deletedRecordsRef.current
+      );
       setIsSyncingDeviceScores(false);
 
       if (batchRes.ok) {
@@ -840,7 +1235,7 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       showToast('Gagal Sinkronisasi Server', errMsg, 'warning');
       return { ok: false, syncedCount: 0, message: errMsg };
     },
-    [deviceSavedSessions, sessions, users, questions, showToast]
+    [deviceSavedSessions, sessions, users, exams, questions, showToast]
   );
 
   const importDeviceSessionsBackup = useCallback(
@@ -855,28 +1250,31 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         };
       }
 
-      const validSessions: ExamSession[] = importedSessions
-        .filter((s) => s && s.id && s.examId && (s.studentId || s.studentUsername))
-        .map((s) => {
-          const { session: integrated } = integrateSessionWithStudents(s, users);
-          const exQuestions = resolveQuestionsForExam(
-            integrated.examId,
-            exams,
-            questions
-          );
-          const hasAnswers = Object.keys(integrated.answers || {}).length > 0;
-          if (exQuestions.length > 0 && hasAnswers && integrated.score === 0) {
-            const metrics = calculateSessionMetrics(exQuestions, integrated.answers);
-            return { ...integrated, ...metrics };
-          }
-          return integrated;
-        });
+      const nowIso = new Date().toISOString();
+      const validSessions: ExamSession[] = [];
+      for (const s of importedSessions) {
+        if (!s || !s.id || !s.examId || (!s.studentId && !s.studentUsername)) continue;
+        const { session: integrated, matchedStudent } = integrateSessionWithStudents(s, users);
+        if (!matchedStudent) continue;
+        const exQuestions = resolveQuestionsForExam(
+          integrated.examId,
+          exams,
+          questions
+        );
+        const hasAnswers = Object.keys(integrated.answers || {}).length > 0;
+        if (exQuestions.length > 0 && hasAnswers && integrated.score === 0) {
+          const metrics = calculateSessionMetrics(exQuestions, integrated.answers);
+          validSessions.push({ ...integrated, ...metrics, updatedAt: nowIso });
+        } else {
+          validSessions.push({ ...integrated, updatedAt: integrated.updatedAt || nowIso });
+        }
+      }
 
       if (validSessions.length === 0) {
         return {
           ok: false,
           importedCount: 0,
-          message: 'Tidak ditemukan format sesi nilai ujian yang valid di dalam berkas.',
+          message: 'Tidak ditemukan format sesi nilai ujian untuk siswa aktif di dalam berkas.',
         };
       }
 
@@ -891,11 +1289,15 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
         return Array.from(map.values());
       });
-      saveLocalDeviceSessionsBackup(validSessions);
+      saveLocalDeviceSessionsBackup(validSessions, deletedRecordsRef.current);
 
       if (isSupabaseConfigured()) {
         setIsSyncingDeviceScores(true);
-        const batchRes = await supabaseService.upsertSessionsBatch(validSessions, users);
+        const batchRes = await supabaseService.upsertSessionsBatch(
+          validSessions,
+          users,
+          deletedRecordsRef.current
+        );
         setIsSyncingDeviceScores(false);
         if (batchRes.ok) {
           setLastSyncedAt(new Date().toISOString());
@@ -909,10 +1311,10 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       showToast('Impor Data Nilai Berhasil', msg, 'success');
       return { ok: true, importedCount: validSessions.length, message: msg };
     },
-    [users, questions, showToast]
+    [users, exams, questions, showToast]
   );
 
-  // Supabase Initial Check & Fetch (dengan pelestarian & auto-sync data nilai pada device siswa)
+  // Supabase Initial Check & Fetch (dengan rekonsiliasi berdasarkan tanggal & waktu updated_at terakhir dan penghapusan tombstone)
   const refreshFromSupabase = useCallback(async () => {
     if (!isSupabaseConfigured()) {
       setSupabaseState('unconfigured');
@@ -922,8 +1324,8 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return;
     }
 
-    // Baca seluruh sesi ujian yang tersimpan pada perangkat ini sebelum fetch agar tidak pernah tertimpa
-    const localDeviceList = readLocalDeviceSessions();
+    const activeDeleted = deletedRecordsRef.current;
+    const localDeviceList = readLocalDeviceSessions(activeDeleted);
 
     setIsSyncingSupabase(true);
     setSupabaseState('checking');
@@ -938,17 +1340,22 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setSupabaseMessage(conn.message);
 
     if (conn.state === 'connected') {
-      // If any new table (e.g. app_settings, students, v_rekap_nilai) or column is missing, attempt automatic creation via RPC
       if (!healthCheck.allReady) {
-        const autoRes = await supabaseService.autoCreateTablesInDatabase();
+        const autoRes = await supabaseService.autoCreateTablesInDatabase(undefined, activeDeleted);
         setTableHealth(autoRes.health.tables);
         setAllTablesReady(autoRes.health.allReady);
       }
 
-      const res = await supabaseService.fetchAllData();
+      const res = await supabaseService.fetchAllData(activeDeleted);
       if (res.ok && res.data) {
         if (res.data.appSettings) {
-          setAppSettings(res.data.appSettings);
+          const remSet = res.data.appSettings;
+          const locSet = appSettingsRef.current;
+          if (parseTimestampMs(locSet.updatedAt) > parseTimestampMs(remSet.updatedAt)) {
+            void supabaseService.upsertAppSettings(locSet);
+          } else {
+            setAppSettings(remSet);
+          }
         }
         const isDbEmpty =
           res.data.classes.length === 0 &&
@@ -956,36 +1363,74 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           res.data.exams.length === 0;
 
         if (isDbEmpty) {
-          // Automatically seed initial data + any local device sessions into Supabase
           const seedPlusLocal = [...INITIAL_SESSIONS];
           for (const ls of localDeviceList) {
             const idx = seedPlusLocal.findIndex((s) => s.id === ls.id);
             if (idx >= 0) seedPlusLocal[idx] = ls;
             else seedPlusLocal.unshift(ls);
           }
-          await supabaseService.syncAllToSupabase({
-            appSettings: INITIAL_APP_SETTINGS,
-            classes: INITIAL_CLASSES,
-            users: INITIAL_USERS,
-            exams: INITIAL_EXAMS,
-            questions: INITIAL_QUESTIONS,
-            sessions: seedPlusLocal,
-          });
+          await supabaseService.syncAllToSupabase(
+            {
+              appSettings: appSettingsRef.current,
+              classes: classesRef.current,
+              users: usersRef.current,
+              exams: examsRef.current,
+              questions: questionsRef.current,
+              sessions: seedPlusLocal,
+            },
+            activeDeleted
+          );
           setSessions(seedPlusLocal);
           const updatedHealth = await supabaseService.checkAllTablesHealth();
           setTableHealth(updatedHealth.tables);
           setAllTablesReady(updatedHealth.allReady);
           setLastSyncedAt(new Date().toISOString());
         } else {
-          const remoteUsers = res.data.users;
-          const remoteExams = res.data.exams;
-          const remoteQuestions = res.data.questions;
-          const remoteSessions = res.data.sessions;
+          // Rekonsiliasi masing-masing tabel berdasarkan tanggal & waktu (updated_at) terakhir
+          const reconciledClasses = res.data.classes.map((rc) => {
+            const lc = classesRef.current.find((c) => c.id === rc.id);
+            if (lc && parseTimestampMs(lc.updatedAt) > parseTimestampMs(rc.updatedAt)) {
+              void supabaseService.upsertClass(lc);
+              return lc;
+            }
+            return rc;
+          });
 
-          setClasses(res.data.classes);
-          setUsers(remoteUsers);
-          setExams(remoteExams);
-          setQuestions(remoteQuestions);
+          const reconciledUsers = res.data.users.map((ru) => {
+            const lu = usersRef.current.find(
+              (u) =>
+                u.id === ru.id ||
+                (u.role === ru.role && u.username.toLowerCase() === ru.username.toLowerCase())
+            );
+            if (lu && parseTimestampMs(lu.updatedAt) > parseTimestampMs(ru.updatedAt)) {
+              void supabaseService.upsertUser(lu);
+              return lu;
+            }
+            return ru;
+          });
+
+          const reconciledExams = res.data.exams.map((re) => {
+            const le = examsRef.current.find((e) => e.id === re.id);
+            if (le && parseTimestampMs(le.updatedAt) > parseTimestampMs(re.updatedAt)) {
+              void supabaseService.upsertExam(le);
+              return le;
+            }
+            return re;
+          });
+
+          const reconciledQuestions = res.data.questions.map((rq) => {
+            const lq = questionsRef.current.find((q) => q.id === rq.id);
+            if (lq && parseTimestampMs(lq.updatedAt) > parseTimestampMs(rq.updatedAt)) {
+              void supabaseService.upsertQuestion(lq);
+              return lq;
+            }
+            return rq;
+          });
+
+          setClasses(reconciledClasses);
+          setUsers(reconciledUsers);
+          setExams(reconciledExams);
+          setQuestions(reconciledQuestions);
 
           // Sinkronkan currentUser (jika siswa sedang login di perangkat ini) agar ID-nya selaras dengan public.students
           setCurrentUser((prevUser) => {
@@ -998,32 +1443,39 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 studentName: prevUser.name,
                 studentKelas: prevUser.kelas,
               },
-              remoteUsers
+              reconciledUsers
             );
             return matchedStu ? { ...prevUser, ...matchedStu, role: 'siswa' } : prevUser;
           });
 
-          // Gabungkan sesi dari server dengan sesi yang tersimpan di perangkat siswa
+          // Gabungkan sesi dari server dengan sesi yang tersimpan di perangkat siswa (HANYA untuk siswa yang masih aktif di reconciledUsers!)
           const mergedSessionMap = new Map<string, ExamSession>();
-          for (const rs of remoteSessions) {
-            const { session: integratedRemote } = integrateSessionWithStudents(
+          for (const rs of res.data.sessions) {
+            const { session: integratedRemote, matchedStudent } = integrateSessionWithStudents(
               rs,
-              remoteUsers
+              reconciledUsers
             );
-            mergedSessionMap.set(integratedRemote.id, integratedRemote);
+            if (matchedStudent) {
+              mergedSessionMap.set(integratedRemote.id, integratedRemote);
+            }
           }
 
           const pendingDeviceToPush: ExamSession[] = [];
 
           for (const rawLocal of localDeviceList) {
-            const { session: integratedLocal } = integrateSessionWithStudents(
+            const { session: integratedLocal, matchedStudent } = integrateSessionWithStudents(
               rawLocal,
-              remoteUsers
+              reconciledUsers
             );
+            // Jangan pernah memulihkan sesi dari siswa yang sudah dihapus (seperti Budi)!
+            if (!matchedStudent) {
+              continue;
+            }
+
             const exQuestions = resolveQuestionsForExam(
               integratedLocal.examId,
-              remoteExams,
-              remoteQuestions
+              reconciledExams,
+              reconciledQuestions
             );
             const hasAns = Object.keys(integratedLocal.answers || {}).length > 0;
             const reconciledLocal: ExamSession =
@@ -1036,7 +1488,6 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                   }
                 : integratedLocal;
 
-            // Cek apakah sesi ini sudah ada di server (berdasarkan ID sesi atau kombinasi examId + studentId/username)
             const existingById = mergedSessionMap.get(reconciledLocal.id);
             const existingByStudentExam =
               existingById ||
@@ -1051,11 +1502,9 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               );
 
             if (!existingByStudentExam) {
-              // Sesi dari perangkat siswa belum masuk ke database server sama sekali!
               mergedSessionMap.set(reconciledLocal.id, reconciledLocal);
               pendingDeviceToPush.push(reconciledLocal);
             } else if (isSessionBetterOrNewer(reconciledLocal, existingByStudentExam)) {
-              // Sesi pada perangkat siswa lebih baru/lengkap (misal sudah selesai/memiliki jawaban lebih banyak)
               const unifiedSession: ExamSession = {
                 ...reconciledLocal,
                 id: existingByStudentExam.id,
@@ -1067,9 +1516,8 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
           const finalSessionsList = Array.from(mergedSessionMap.values());
           setSessions(finalSessionsList);
-          saveLocalDeviceSessionsBackup(finalSessionsList);
+          replaceLocalDeviceSessionsBackup(finalSessionsList, activeDeleted);
 
-          // Jika ada nilai dari perangkat siswa yang belum masuk ke database server:
           if (pendingDeviceToPush.length > 0) {
             const shouldAutoSync =
               localStorage.getItem(STORAGE_KEYS.AUTO_SYNC_DEVICE_SCORES) !== 'false';
@@ -1077,7 +1525,8 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               setIsSyncingDeviceScores(true);
               const pushRes = await supabaseService.upsertSessionsBatch(
                 pendingDeviceToPush,
-                remoteUsers
+                reconciledUsers,
+                activeDeleted
               );
               setIsSyncingDeviceScores(false);
               if (pushRes.ok) {
@@ -1109,15 +1558,17 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
       }
     } else if (conn.state === 'schema_missing') {
-      // Attempt automatic table creation if RPC exists
-      const autoRes = await supabaseService.autoCreateTablesInDatabase({
-        appSettings: INITIAL_APP_SETTINGS,
-        classes: INITIAL_CLASSES,
-        users: INITIAL_USERS,
-        exams: INITIAL_EXAMS,
-        questions: INITIAL_QUESTIONS,
-        sessions: INITIAL_SESSIONS,
-      });
+      const autoRes = await supabaseService.autoCreateTablesInDatabase(
+        {
+          appSettings: appSettingsRef.current,
+          classes: classesRef.current,
+          users: usersRef.current,
+          exams: examsRef.current,
+          questions: questionsRef.current,
+          sessions: sessionsRef.current,
+        },
+        activeDeleted
+      );
       setTableHealth(autoRes.health.tables);
       setAllTablesReady(autoRes.health.allReady);
       if (autoRes.ok) {
@@ -1140,14 +1591,17 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
 
     setIsSyncingSupabase(true);
-    const res = await supabaseService.autoCreateTablesInDatabase({
-      appSettings,
-      classes,
-      users,
-      exams,
-      questions,
-      sessions,
-    });
+    const res = await supabaseService.autoCreateTablesInDatabase(
+      {
+        appSettings,
+        classes,
+        users,
+        exams,
+        questions,
+        sessions,
+      },
+      deletedRecordsRef.current
+    );
     setTableHealth(res.health.tables);
     setAllTablesReady(res.health.allReady);
     setIsSyncingSupabase(false);
@@ -1183,14 +1637,28 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return;
     }
 
-    const res = await supabaseService.syncAllToSupabase({
-      appSettings,
-      classes,
-      users,
-      exams,
-      questions,
-      sessions,
-    });
+    const res = await supabaseService.syncAllToSupabase(
+      {
+        appSettings,
+        classes,
+        users,
+        exams,
+        questions,
+        sessions,
+      },
+      deletedRecordsRef.current
+    );
+    if (res.ok && res.reconciledData) {
+      if (res.reconciledData.appSettings) {
+        setAppSettings(res.reconciledData.appSettings);
+      }
+      setClasses(res.reconciledData.classes);
+      setUsers(res.reconciledData.users);
+      setExams(res.reconciledData.exams);
+      setQuestions(res.reconciledData.questions);
+      setSessions(res.reconciledData.sessions);
+      replaceLocalDeviceSessionsBackup(res.reconciledData.sessions, deletedRecordsRef.current);
+    }
     const healthCheck = await supabaseService.checkAllTablesHealth();
     setTableHealth(healthCheck.tables);
     setAllTablesReady(healthCheck.allReady);
@@ -1325,9 +1793,28 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           if (payload.eventType === 'INSERT' || payload.eventType === 'UPDATE') {
             if (payload.new) {
               const u = mapRowToUser(payload.new as Record<string, unknown>);
+              if (u.role === 'siswa') return;
+              if (
+                isDeletedMoreRecently(
+                  {
+                    id: u.id,
+                    table: 'users',
+                    identifier: u.username,
+                    secondaryIdentifier: u.nomorPeserta,
+                    name: u.name,
+                    updatedAt: u.updatedAt,
+                  },
+                  deletedRecordsRef.current
+                )
+              ) {
+                return;
+              }
               setUsers((prev) => {
                 const idx = prev.findIndex((item) => item.id === u.id);
                 if (idx >= 0) {
+                  if (parseTimestampMs(prev[idx].updatedAt) > parseTimestampMs(u.updatedAt)) {
+                    return prev;
+                  }
                   const copy = [...prev];
                   copy[idx] = { ...copy[idx], ...u };
                   return copy;
@@ -1363,9 +1850,27 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           if (payload.eventType === 'INSERT' || payload.eventType === 'UPDATE') {
             if (payload.new) {
               const s = mapRowToUser(payload.new as Record<string, unknown>);
+              if (
+                isDeletedMoreRecently(
+                  {
+                    id: s.id,
+                    table: 'students',
+                    identifier: s.username,
+                    secondaryIdentifier: s.nomorPeserta,
+                    name: s.name,
+                    updatedAt: s.updatedAt,
+                  },
+                  deletedRecordsRef.current
+                )
+              ) {
+                return;
+              }
               setUsers((prev) => {
                 const idx = prev.findIndex((item) => item.id === s.id);
                 if (idx >= 0) {
+                  if (parseTimestampMs(prev[idx].updatedAt) > parseTimestampMs(s.updatedAt)) {
+                    return prev;
+                  }
                   const copy = [...prev];
                   copy[idx] = { ...copy[idx], ...s, role: 'siswa' };
                   return copy;
@@ -1767,9 +2272,7 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               cleanKey === studentCandidate.password.toLowerCase())
         ) ||
         cleanKey === studentCandidate.nomorPeserta.toLowerCase() ||
-        cleanKey === studentCandidate.username.toLowerCase() ||
-        cleanKey === 'cbt-2026' ||
-        cleanKey === 'password123';
+        cleanKey === studentCandidate.username.toLowerCase();
 
       if (!isStudentValid) {
         return {
@@ -1803,9 +2306,7 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               cleanKey === staffCandidate.password.toLowerCase())
         ) ||
         cleanKey === staffCandidate.nomorPeserta.toLowerCase() ||
-        cleanKey === staffCandidate.username.toLowerCase() ||
-        cleanKey === 'cbt-2026*' ||
-        cleanKey === 'password123';
+        cleanKey === staffCandidate.username.toLowerCase();
 
       if (!isStaffValid) {
         return {
@@ -1859,6 +2360,7 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
     const studentCount = users.filter((u) => u.role === 'siswa').length + 1;
     const padded = String(studentCount).padStart(3, '0');
+    const nowIso = new Date().toISOString();
     const newUser: UserAccount = {
       id: `usr-siswa-${Date.now()}`,
       username: cleanUsername,
@@ -1868,7 +2370,16 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       nomorPeserta: `26-01-0104-${padded}`,
       jenisKelamin: data.jenisKelamin,
       sekolah: 'SMA Negeri 1 Nusantara Jakarta',
+      createdAt: nowIso,
+      updatedAt: nowIso,
     };
+    clearDeletedRecordForEntity({
+      id: newUser.id,
+      table: 'students',
+      identifier: newUser.username,
+      secondaryIdentifier: newUser.nomorPeserta,
+      name: newUser.name,
+    });
     setUsers((prev) => [...prev, newUser]);
     setCurrentUser(newUser);
     void supabaseService.upsertUser(newUser);
@@ -1884,12 +2395,20 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const addExam = (
     examData: Omit<ExamPackage, 'id' | 'createdAt' | 'token'> & { token?: string }
   ) => {
+    const nowIso = new Date().toISOString();
     const newExam: ExamPackage = {
       ...examData,
       id: `exam-${Date.now()}`,
       token: examData.token?.toUpperCase() || generateRandomToken(),
-      createdAt: new Date().toISOString(),
+      createdAt: nowIso,
+      updatedAt: nowIso,
     };
+    clearDeletedRecordForEntity({
+      id: newExam.id,
+      table: 'exams',
+      identifier: newExam.code,
+      name: newExam.title,
+    });
     setExams((prev) => [newExam, ...prev]);
     void supabaseService.upsertExam(newExam);
     showToast('Paket Ujian Dibuat', `${newExam.title} berhasil ditambahkan.`, 'success');
@@ -1897,10 +2416,11 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const updateExam = (id: string, updates: Partial<ExamPackage>) => {
+    const nowIso = new Date().toISOString();
     setExams((prev) =>
       prev.map((ex) => {
         if (ex.id !== id) return ex;
-        const updated = { ...ex, ...updates };
+        const updated = { ...ex, ...updates, updatedAt: nowIso };
         void supabaseService.upsertExam(updated);
         return updated;
       })
@@ -1909,6 +2429,19 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const deleteExam = (id: string) => {
+    const targetExam = exams.find((ex) => ex.id === id);
+    const nowIso = new Date().toISOString();
+    if (targetExam) {
+      recordDeletedEntries([
+        {
+          id: targetExam.id,
+          table: 'exams',
+          identifier: targetExam.code,
+          name: targetExam.title,
+          deletedAt: nowIso,
+        },
+      ]);
+    }
     const dependentExams = exams.filter((ex) => ex.id !== id && ex.sourceExamId === id);
     const nextHolderExam = dependentExams[0];
 
@@ -1918,12 +2451,12 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         .map((ex) => {
           if (ex.sourceExamId !== id) return ex;
           if (nextHolderExam && ex.id === nextHolderExam.id) {
-            const promoted: ExamPackage = { ...ex, sourceExamId: undefined };
+            const promoted: ExamPackage = { ...ex, sourceExamId: undefined, updatedAt: nowIso };
             void supabaseService.upsertExam(promoted);
             return promoted;
           }
           if (nextHolderExam) {
-            const relinked: ExamPackage = { ...ex, sourceExamId: nextHolderExam.id };
+            const relinked: ExamPackage = { ...ex, sourceExamId: nextHolderExam.id, updatedAt: nowIso };
             void supabaseService.upsertExam(relinked);
             return relinked;
           }
@@ -1940,6 +2473,7 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const reassigned: Question = {
           ...q,
           examId: nextHolderExam ? nextHolderExam.id : '',
+          updatedAt: nowIso,
         };
         updatedQuestions.push(reassigned);
         return reassigned;
@@ -1950,7 +2484,11 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return nextList;
     });
 
-    setSessions((prev) => prev.filter((s) => s.examId !== id));
+    setSessions((prev) => {
+      const next = prev.filter((s) => s.examId !== id);
+      replaceLocalDeviceSessionsBackup(next, deletedRecordsRef.current);
+      return next;
+    });
     void supabaseService.deleteExam(id);
     showToast(
       'Paket & Jadwal Ujian Dihapus',
@@ -1961,10 +2499,11 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const regenerateExamToken = (examId: string) => {
     const newToken = generateRandomToken();
+    const nowIso = new Date().toISOString();
     setExams((prev) =>
       prev.map((ex) => {
         if (ex.id !== examId) return ex;
-        const updated = { ...ex, token: newToken };
+        const updated = { ...ex, token: newToken, updatedAt: nowIso };
         void supabaseService.upsertExam(updated);
         return updated;
       })
@@ -1996,13 +2535,17 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const examQuestions = resolveQuestionsForExam(qData.examId, exams, questions);
     const nextNumber = examQuestions.length + 1;
+    const nowIso = new Date().toISOString();
     const newQuestion: Question = {
       ...qData,
       examId: effectiveExamId,
       topic: effectiveTopic,
       id: `q-${Date.now()}`,
       number: nextNumber,
+      createdAt: nowIso,
+      updatedAt: nowIso,
     };
+    clearDeletedRecordForEntity({ id: newQuestion.id, table: 'questions' });
     setQuestions((prev) => [...prev, newQuestion]);
     void supabaseService.upsertQuestion(newQuestion);
     showToast('Soal Ditambahkan', `Butir soal nomor ${nextNumber} berhasil disimpan ke Bank Soal.`, 'success');
@@ -2027,7 +2570,15 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       .filter((q) => q.examId === effectiveExamId)
       .sort((a, b) => a.number - b.number);
 
+    const nowIso = new Date().toISOString();
     if (mode === 'replace' && existingForExam.length > 0) {
+      recordDeletedEntries(
+        existingForExam.map((oldQ) => ({
+          id: oldQ.id,
+          table: 'questions' as const,
+          deletedAt: nowIso,
+        }))
+      );
       for (const oldQ of existingForExam) {
         void supabaseService.deleteQuestion(oldQ.id);
       }
@@ -2040,6 +2591,8 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       id: `q-${nowTs}-${idx + 1}`,
       examId: effectiveExamId,
       number: startNumber + idx,
+      createdAt: nowIso,
+      updatedAt: nowIso,
     }));
 
     setQuestions((prev) => {
@@ -2123,10 +2676,11 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const updateQuestion = (id: string, updates: Partial<Question>) => {
+    const nowIso = new Date().toISOString();
     setQuestions((prev) =>
       prev.map((q) => {
         if (q.id !== id) return q;
-        const updated = { ...q, ...updates };
+        const updated = { ...q, ...updates, updatedAt: nowIso };
         void supabaseService.upsertQuestion(updated);
         return updated;
       })
@@ -2137,6 +2691,14 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const deleteQuestion = (id: string) => {
     const target = questions.find((q) => q.id === id);
     if (!target) return;
+    const nowIso = new Date().toISOString();
+    recordDeletedEntries([
+      {
+        id: target.id,
+        table: 'questions',
+        deletedAt: nowIso,
+      },
+    ]);
     void supabaseService.deleteQuestion(id);
     if (target.storagePath) {
       void supabaseService.deleteQuestionPhoto(target.storagePath);
@@ -2147,7 +2709,7 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const renumbered: Question[] = [];
       const nextList = filtered.map((q) => {
         if (q.examId === target.examId) {
-          const updated = { ...q, number: counter++ };
+          const updated = { ...q, number: counter++, updatedAt: nowIso };
           renumbered.push(updated);
           return updated;
         }
@@ -2243,6 +2805,7 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       ) || currentUser;
 
     const metrics = calculateSessionMetrics(examQuestions, {});
+    const nowIso = new Date().toISOString();
     const newSession: ExamSession = {
       id: `ses-${Date.now()}`,
       examId: exam.id,
@@ -2251,7 +2814,8 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       studentUsername: matchedStudent.username,
       studentKelas: matchedStudent.kelas,
       studentNomorPeserta: matchedStudent.nomorPeserta,
-      startedAt: new Date().toISOString(),
+      startedAt: nowIso,
+      updatedAt: nowIso,
       status: 'in_progress',
       answers: {},
       doubtFlags: {},
@@ -2260,8 +2824,15 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       ...metrics,
     };
 
+    clearDeletedRecordForEntity({
+      id: newSession.id,
+      table: 'exam_sessions',
+      identifier: newSession.studentUsername,
+      secondaryIdentifier: newSession.studentNomorPeserta,
+      name: newSession.studentName,
+    });
     setSessions((prev) => [newSession, ...prev]);
-    saveLocalDeviceSessionsBackup([newSession]);
+    saveLocalDeviceSessionsBackup([newSession], deletedRecordsRef.current);
     void supabaseService.upsertSession(newSession, matchedStudent);
 
     // Notifikasi Proktor saat Siswa Masuk Ujian
@@ -2280,6 +2851,7 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const saveAnswer = (sessionId: string, questionId: string, answerValue: string) => {
+    const nowIso = new Date().toISOString();
     setSessions((prev) =>
       prev.map((s) => {
         if (s.id !== sessionId || s.status !== 'in_progress') return s;
@@ -2295,11 +2867,12 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           {
             ...s,
             answers: updatedAnswers,
+            updatedAt: nowIso,
             ...metrics,
           },
           users
         );
-        saveLocalDeviceSessionsBackup([integrated]);
+        saveLocalDeviceSessionsBackup([integrated], deletedRecordsRef.current);
         void supabaseService.upsertSession(integrated, matchedStudent || currentUser || undefined);
         return integrated;
       })
@@ -2307,6 +2880,7 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const toggleDoubtFlag = (sessionId: string, questionId: string) => {
+    const nowIso = new Date().toISOString();
     setSessions((prev) =>
       prev.map((s) => {
         if (s.id !== sessionId || s.status !== 'in_progress') return s;
@@ -2320,8 +2894,9 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const updated: ExamSession = {
           ...s,
           doubtFlags: nextFlags,
+          updatedAt: nowIso,
         };
-        saveLocalDeviceSessionsBackup([updated]);
+        saveLocalDeviceSessionsBackup([updated], deletedRecordsRef.current);
         void supabaseService.upsertSession(updated, currentUser || undefined);
         return updated;
       })
@@ -2339,6 +2914,7 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const recordTabSwitch = (sessionId: string) => {
+    const nowIso = new Date().toISOString();
     setSessions((prev) =>
       prev.map((s) => {
         if (s.id !== sessionId || s.status !== 'in_progress') return s;
@@ -2346,8 +2922,9 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const updated: ExamSession = {
           ...s,
           tabSwitchCount: s.tabSwitchCount + 1,
+          updatedAt: nowIso,
         };
-        saveLocalDeviceSessionsBackup([updated]);
+        saveLocalDeviceSessionsBackup([updated], deletedRecordsRef.current);
         void supabaseService.upsertSession(updated, currentUser || undefined);
 
         // Notifikasi Peringatan Integritas Proktor saat Terdeteksi Perpindahan Tab
@@ -2373,11 +2950,13 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (!target) return undefined;
     const examQuestions = getQuestionsByExam(target.examId);
     const metrics = calculateSessionMetrics(examQuestions, target.answers);
+    const nowIso = new Date().toISOString();
     const { session: finishedSession, matchedStudent } = integrateSessionWithStudents(
       {
         ...target,
         status: timedOut ? 'timed_out' : 'completed',
-        submittedAt: new Date().toISOString(),
+        submittedAt: nowIso,
+        updatedAt: nowIso,
         doubtFlags: {},
         ...metrics,
       },
@@ -2386,7 +2965,7 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setSessions((prev) =>
       prev.map((s) => (s.id === sessionId ? finishedSession : s))
     );
-    saveLocalDeviceSessionsBackup([finishedSession]);
+    saveLocalDeviceSessionsBackup([finishedSession], deletedRecordsRef.current);
 
     const exObj = exams.find((e) => e.id === target.examId);
     if (timedOut) {
@@ -2446,11 +3025,13 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (!target) return undefined;
     const examQuestions = getQuestionsByExam(target.examId);
     const metrics = calculateSessionMetrics(examQuestions, target.answers);
+    const nowIso = new Date().toISOString();
     const { session: finishedSession, matchedStudent } = integrateSessionWithStudents(
       {
         ...target,
         status: 'completed',
-        submittedAt: new Date().toISOString(),
+        submittedAt: nowIso,
+        updatedAt: nowIso,
         doubtFlags: {},
         ...metrics,
       },
@@ -2459,7 +3040,7 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setSessions((prev) =>
       prev.map((s) => (s.id === sessionId ? finishedSession : s))
     );
-    saveLocalDeviceSessionsBackup([finishedSession]);
+    saveLocalDeviceSessionsBackup([finishedSession], deletedRecordsRef.current);
 
     const exObj = exams.find((e) => e.id === target.examId);
     addProctorAlert({
@@ -2475,7 +3056,7 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
 
     void supabaseService
-      .upsertSession(finishedSession, matchedStudent || currentUser || undefined)
+      .upsertSession(finishedSession, matchedStudent || undefined)
       .then((res) => {
         if (res.ok) {
           setUnsyncedDeviceSessionIds((prev) =>
@@ -2502,18 +3083,25 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const resetStudentSession = (sessionId: string) => {
-    setSessions((prev) => prev.filter((s) => s.id !== sessionId));
-    try {
-      const existingBackup = readLocalDeviceSessions().filter(
-        (s) => s.id !== sessionId
-      );
-      localStorage.setItem(
-        STORAGE_KEYS.DEVICE_SESSIONS_BACKUP,
-        JSON.stringify(existingBackup)
-      );
-    } catch {
-      // ignore
+    const target = sessions.find((s) => s.id === sessionId);
+    const nowIso = new Date().toISOString();
+    if (target) {
+      recordDeletedEntries([
+        {
+          id: target.id,
+          table: 'exam_sessions',
+          identifier: target.studentUsername,
+          secondaryIdentifier: target.studentNomorPeserta,
+          name: target.studentName,
+          deletedAt: nowIso,
+        },
+      ]);
     }
+    setSessions((prev) => {
+      const next = prev.filter((s) => s.id !== sessionId);
+      replaceLocalDeviceSessionsBackup(next, deletedRecordsRef.current);
+      return next;
+    });
     void supabaseService.deleteSession(sessionId);
     showToast(
       'Sesi Peserta Direset',
@@ -2534,12 +3122,21 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     ) {
       return { ok: false, message: 'Nama kelas atau kode kelas sudah terdaftar.' };
     }
+    const nowIso = new Date().toISOString();
     const newCls: ClassRoom = {
       ...clsData,
       id: `kls-${Date.now()}`,
       namaKelas: cleanName,
       kodeKelas: clsData.kodeKelas.trim().toUpperCase(),
+      createdAt: nowIso,
+      updatedAt: nowIso,
     };
+    clearDeletedRecordForEntity({
+      id: newCls.id,
+      table: 'classes',
+      identifier: newCls.kodeKelas,
+      secondaryIdentifier: newCls.namaKelas,
+    });
     setClasses((prev) => [...prev, newCls]);
     void supabaseService.upsertClass(newCls);
     showToast('Data Kelas Ditambahkan', `Kelas ${newCls.namaKelas} berhasil dibuat.`, 'success');
@@ -2548,10 +3145,11 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const updateClassRoom = (id: string, updates: Partial<ClassRoom>) => {
     const oldClass = classes.find((c) => c.id === id);
+    const nowIso = new Date().toISOString();
     setClasses((prev) =>
       prev.map((c) => {
         if (c.id !== id) return c;
-        const updated = { ...c, ...updates };
+        const updated = { ...c, ...updates, updatedAt: nowIso };
         void supabaseService.upsertClass(updated);
         return updated;
       })
@@ -2561,7 +3159,7 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setUsers((prev) =>
         prev.map((u) => {
           if (u.kelas !== oldClass.namaKelas) return u;
-          const updatedUser = { ...u, kelas: nextName };
+          const updatedUser = { ...u, kelas: nextName, updatedAt: nowIso };
           void supabaseService.upsertUser(updatedUser);
           return updatedUser;
         })
@@ -2569,7 +3167,7 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setSessions((prev) =>
         prev.map((s) => {
           if (s.studentKelas !== oldClass.namaKelas) return s;
-          const updatedSession = { ...s, studentKelas: nextName };
+          const updatedSession = { ...s, studentKelas: nextName, updatedAt: nowIso };
           void supabaseService.upsertSession(updatedSession);
           return updatedSession;
         })
@@ -2580,6 +3178,19 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const deleteClassRoom = (id: string) => {
     const target = classes.find((c) => c.id === id);
+    const nowIso = new Date().toISOString();
+    if (target) {
+      recordDeletedEntries([
+        {
+          id: target.id,
+          table: 'classes',
+          identifier: target.kodeKelas,
+          secondaryIdentifier: target.namaKelas,
+          name: target.waliKelas,
+          deletedAt: nowIso,
+        },
+      ]);
+    }
     setClasses((prev) => prev.filter((c) => c.id !== id));
     void supabaseService.deleteClass(id);
     showToast(
@@ -2599,6 +3210,7 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       unansweredCount: number;
     }
   ) => {
+    const nowIso = new Date().toISOString();
     setSessions((prev) =>
       prev.map((s) => {
         if (s.id !== sessionId) return s;
@@ -2611,8 +3223,10 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           wrongCount: updates.wrongCount,
           unansweredCount: updates.unansweredCount,
           status: s.status === 'in_progress' ? 'completed' : s.status,
-          submittedAt: s.submittedAt || new Date().toISOString(),
+          submittedAt: s.submittedAt || nowIso,
+          updatedAt: nowIso,
         };
+        saveLocalDeviceSessionsBackup([updated], deletedRecordsRef.current);
         void supabaseService.upsertSession(updated);
         return updated;
       })
@@ -2667,6 +3281,7 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       studentNomorPeserta: student.nomorPeserta,
       startedAt: nowIso,
       submittedAt: nowIso,
+      updatedAt: nowIso,
       status: 'completed',
       answers: {},
       doubtFlags: {},
@@ -2680,8 +3295,16 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       unansweredCount: unanswered,
       totalQuestions: totalQ,
     };
+    clearDeletedRecordForEntity({
+      id: newSession.id,
+      table: 'exam_sessions',
+      identifier: newSession.studentUsername,
+      secondaryIdentifier: newSession.studentNomorPeserta,
+      name: newSession.studentName,
+    });
     setSessions((prev) => [newSession, ...prev]);
-    void supabaseService.upsertSession(newSession);
+    saveLocalDeviceSessionsBackup([newSession], deletedRecordsRef.current);
+    void supabaseService.upsertSession(newSession, student);
     showToast(
       'Data Nilai Ditambahkan',
       `Nilai ${student.name} (${clampedScore}) berhasil direkam ke buku nilai.`,
@@ -2692,8 +3315,9 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   // App Settings Management
   const updateAppSettings = (updates: Partial<AppSettings>) => {
+    const nowIso = new Date().toISOString();
     setAppSettings((prev) => {
-      const next: AppSettings = { ...prev, ...updates, id: 'default' };
+      const next: AppSettings = { ...prev, ...updates, id: 'default', updatedAt: nowIso };
       void supabaseService.upsertAppSettings(next);
       return next;
     });
@@ -2731,6 +3355,7 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     ) {
       return { ok: false, message: 'Nomor Peserta / NIP sudah digunakan oleh akun lain.' };
     }
+    const nowIso = new Date().toISOString();
     const newUser: UserAccount = {
       ...userData,
       id: `usr-${userData.role}-${Date.now()}`,
@@ -2742,7 +3367,16 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         (userData.role === 'siswa'
           ? `CBT-${resolvedNoPeserta.slice(-3) || '2026'}*`
           : `${userData.role.toUpperCase()}-CBT#01`),
+      createdAt: nowIso,
+      updatedAt: nowIso,
     };
+    clearDeletedRecordForEntity({
+      id: newUser.id,
+      table: newUser.role === 'siswa' ? 'students' : 'users',
+      identifier: newUser.username,
+      secondaryIdentifier: newUser.nomorPeserta,
+      name: newUser.name,
+    });
     setUsers((prev) => [...prev, newUser]);
     void supabaseService.upsertUser(newUser);
     showToast('Akun Ditambahkan', `${newUser.name} berhasil didaftarkan.`, 'success');
@@ -2759,6 +3393,7 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     );
 
     const now = Date.now();
+    const nowIso = new Date(now).toISOString();
     let autoIncrementOffset = 0;
 
     items.forEach((rawItem, idx) => {
@@ -2832,7 +3467,16 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         nomorPeserta,
         jenisKelamin,
         sekolah,
+        createdAt: nowIso,
+        updatedAt: nowIso,
       };
+      clearDeletedRecordForEntity({
+        id: newUser.id,
+        table: newUser.role === 'siswa' ? 'students' : 'users',
+        identifier: newUser.username,
+        secondaryIdentifier: newUser.nomorPeserta,
+        name: newUser.name,
+      });
       created.push(newUser);
     });
 
@@ -2845,10 +3489,11 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const updateUserAccount = (id: string, updates: Partial<UserAccount>) => {
+    const nowIso = new Date().toISOString();
     setUsers((prev) =>
       prev.map((u) => {
         if (u.id !== id) return u;
-        const updated = { ...u, ...updates };
+        const updated = { ...u, ...updates, updatedAt: nowIso };
         void supabaseService.upsertUser(updated);
         return updated;
       })
@@ -2862,13 +3507,14 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           studentUsername: updates.username ?? s.studentUsername,
           studentKelas: updates.kelas ?? s.studentKelas,
           studentNomorPeserta: updates.nomorPeserta ?? s.studentNomorPeserta,
+          updatedAt: nowIso,
         };
         void supabaseService.upsertSession(updatedSession);
         return updatedSession;
       })
     );
     if (currentUser?.id === id) {
-      setCurrentUser((prev) => (prev ? { ...prev, ...updates } : null));
+      setCurrentUser((prev) => (prev ? { ...prev, ...updates, updatedAt: nowIso } : null));
     }
     showToast('Data Akun Diperbarui', 'Perubahan identitas pengguna disimpan.', 'success');
   };
@@ -2878,10 +3524,64 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       showToast('Tidak Diizinkan', 'Anda tidak dapat menghapus akun yang sedang aktif.', 'error');
       return;
     }
+    const targetUser = users.find((u) => u.id === id);
+    const nowIso = new Date().toISOString();
+    const tombstones: DeletedRecordEntry[] = [
+      {
+        id,
+        table: targetUser?.role === 'siswa' ? 'students' : 'users',
+        identifier: targetUser?.username,
+        secondaryIdentifier: targetUser?.nomorPeserta,
+        name: targetUser?.name,
+        deletedAt: nowIso,
+      },
+    ];
+    const matchingSessions = sessions.filter(
+      (s) =>
+        s.studentId === id ||
+        (targetUser?.username &&
+          s.studentUsername &&
+          s.studentUsername.toLowerCase() === targetUser.username.toLowerCase()) ||
+        (targetUser?.nomorPeserta &&
+          s.studentNomorPeserta &&
+          s.studentNomorPeserta.toLowerCase() === targetUser.nomorPeserta.toLowerCase()) ||
+        (targetUser?.name &&
+          s.studentName &&
+          s.studentName.trim().toLowerCase() === targetUser.name.trim().toLowerCase())
+    );
+    for (const ms of matchingSessions) {
+      tombstones.push({
+        id: ms.id,
+        table: 'exam_sessions',
+        identifier: ms.studentUsername,
+        secondaryIdentifier: ms.studentNomorPeserta,
+        name: ms.studentName,
+        deletedAt: nowIso,
+      });
+    }
+    recordDeletedEntries(tombstones);
+
     setUsers((prev) => prev.filter((u) => u.id !== id));
-    setSessions((prev) => prev.filter((s) => s.studentId !== id));
-    void supabaseService.deleteUser(id);
-    showToast('Akun Dihapus', 'Data pengguna beserta riwayat sesinya telah dihapus.', 'info');
+    setSessions((prev) => {
+      const next = prev.filter(
+        (s) =>
+          s.studentId !== id &&
+          !(
+            targetUser?.username &&
+            s.studentUsername &&
+            s.studentUsername.toLowerCase() === targetUser.username.toLowerCase()
+          ) &&
+          !(
+            targetUser?.nomorPeserta &&
+            s.studentNomorPeserta &&
+            s.studentNomorPeserta.toLowerCase() === targetUser.nomorPeserta.toLowerCase()
+          )
+      );
+      replaceLocalDeviceSessionsBackup(next, [...deletedRecordsRef.current, ...tombstones]);
+      return next;
+    });
+    void supabaseService.deleteUser(id, targetUser);
+    showToast('Akun Dihapus', 'Data pengguna beserta riwayat sesinya telah dihapus dari aplikasi dan database Supabase.', 'info');
   };
 
   const bulkDeleteUsers = (ids: string[]) => {
@@ -2901,15 +3601,64 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
 
     const idSet = new Set(deletableIds);
+    const targetUsers = users.filter((u) => idSet.has(u.id));
+    const nowIso = new Date().toISOString();
+    const tombstones: DeletedRecordEntry[] = targetUsers.map((u) => ({
+      id: u.id,
+      table: u.role === 'siswa' ? 'students' : 'users',
+      identifier: u.username,
+      secondaryIdentifier: u.nomorPeserta,
+      name: u.name,
+      deletedAt: nowIso,
+    }));
+
+    const targetUsernames = new Set(
+      targetUsers.map((u) => u.username.trim().toLowerCase()).filter(Boolean)
+    );
+    const targetNomorPeserta = new Set(
+      targetUsers.map((u) => u.nomorPeserta.trim().toLowerCase()).filter(Boolean)
+    );
+
+    const matchingSessions = sessions.filter(
+      (s) =>
+        idSet.has(s.studentId) ||
+        (s.studentUsername && targetUsernames.has(s.studentUsername.trim().toLowerCase())) ||
+        (s.studentNomorPeserta &&
+          targetNomorPeserta.has(s.studentNomorPeserta.trim().toLowerCase()))
+    );
+    for (const ms of matchingSessions) {
+      tombstones.push({
+        id: ms.id,
+        table: 'exam_sessions',
+        identifier: ms.studentUsername,
+        secondaryIdentifier: ms.studentNomorPeserta,
+        name: ms.studentName,
+        deletedAt: nowIso,
+      });
+    }
+    recordDeletedEntries(tombstones);
+
     setUsers((prev) => prev.filter((u) => !idSet.has(u.id)));
-    setSessions((prev) => prev.filter((s) => !idSet.has(s.studentId)));
-    void supabaseService.bulkDeleteUsers(deletableIds);
+    setSessions((prev) => {
+      const next = prev.filter(
+        (s) =>
+          !idSet.has(s.studentId) &&
+          !(s.studentUsername && targetUsernames.has(s.studentUsername.trim().toLowerCase())) &&
+          !(
+            s.studentNomorPeserta &&
+            targetNomorPeserta.has(s.studentNomorPeserta.trim().toLowerCase())
+          )
+      );
+      replaceLocalDeviceSessionsBackup(next, [...deletedRecordsRef.current, ...tombstones]);
+      return next;
+    });
+    void supabaseService.bulkDeleteUsers(deletableIds, targetUsers);
 
     showToast(
       `${deletableIds.length} Data Berhasil Dihapus`,
       skippedActiveUser
         ? `${deletableIds.length} akun dihapus (akun aktif Anda dilewati).`
-        : `Total ${deletableIds.length} akun beserta riwayat sesinya telah dihapus secara massal.`,
+        : `Total ${deletableIds.length} akun beserta riwayat sesinya telah dihapus secara massal dari aplikasi dan database Supabase.`,
       'info'
     );
     return { deletedCount: deletableIds.length, skippedActiveUser };
@@ -2928,19 +3677,30 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const resetAllDemoData = () => {
+    setDeletedRecords([]);
+    deletedRecordsRef.current = [];
+    try {
+      localStorage.removeItem(STORAGE_KEYS.DELETED_RECORDS);
+      localStorage.removeItem(STORAGE_KEYS.DEVICE_SESSIONS_BACKUP);
+    } catch {
+      // ignore
+    }
     setClasses(INITIAL_CLASSES);
     setUsers(INITIAL_USERS);
     setExams(INITIAL_EXAMS);
     setQuestions(INITIAL_QUESTIONS);
     setSessions(INITIAL_SESSIONS);
     if (isSupabaseConfigured()) {
-      void supabaseService.syncAllToSupabase({
-        classes: INITIAL_CLASSES,
-        users: INITIAL_USERS,
-        exams: INITIAL_EXAMS,
-        questions: INITIAL_QUESTIONS,
-        sessions: INITIAL_SESSIONS,
-      });
+      void supabaseService.syncAllToSupabase(
+        {
+          classes: INITIAL_CLASSES,
+          users: INITIAL_USERS,
+          exams: INITIAL_EXAMS,
+          questions: INITIAL_QUESTIONS,
+          sessions: INITIAL_SESSIONS,
+        },
+        []
+      );
     }
     showToast(
       'Data Simulasi Direset',

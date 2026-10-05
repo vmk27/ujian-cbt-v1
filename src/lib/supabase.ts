@@ -2,6 +2,7 @@ import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import {
   AppSettings,
   ClassRoom,
+  DeletedRecordEntry,
   ExamPackage,
   ExamSession,
   ExamStatus,
@@ -45,11 +46,65 @@ export const getSupabaseProjectRef = (): string => {
   }
 };
 
+export function parseTimestampMs(ts?: string | null): number {
+  if (!ts) return 0;
+  const parsed = Date.parse(ts);
+  return Number.isNaN(parsed) ? 0 : parsed;
+}
+
+export function isDeletedMoreRecently(
+  params: {
+    id?: string;
+    table: DeletedRecordEntry['table'];
+    identifier?: string;
+    secondaryIdentifier?: string;
+    name?: string;
+    updatedAt?: string;
+  },
+  deletedRecords: DeletedRecordEntry[]
+): boolean {
+  if (!deletedRecords || deletedRecords.length === 0) return false;
+  const cleanId = (params.id || '').trim().toLowerCase();
+  const cleanIdent = (params.identifier || '').trim().toLowerCase();
+  const cleanSec = (params.secondaryIdentifier || '').trim().toLowerCase();
+  const cleanName = (params.name || '').trim().toLowerCase();
+  const rowUpdatedMs = parseTimestampMs(params.updatedAt);
+
+  for (const del of deletedRecords) {
+    const sameTableOrUserGroup =
+      del.table === params.table ||
+      ((del.table === 'users' || del.table === 'students') &&
+        (params.table === 'users' || params.table === 'students' || params.table === 'exam_sessions'));
+    if (!sameTableOrUserGroup) continue;
+
+    const delId = (del.id || '').trim().toLowerCase();
+    const delIdent = (del.identifier || '').trim().toLowerCase();
+    const delSec = (del.secondaryIdentifier || '').trim().toLowerCase();
+    const delName = (del.name || '').trim().toLowerCase();
+
+    const matched =
+      (cleanId && delId && cleanId === delId) ||
+      (cleanIdent && delIdent && cleanIdent === delIdent) ||
+      (cleanSec && delSec && cleanSec === delSec) ||
+      (cleanName && delName && cleanName === delName);
+
+    if (matched) {
+      const delMs = parseTimestampMs(del.deletedAt);
+      // Toleransi 60 detik untuk perbedaan jam client vs server database
+      if (rowUpdatedMs === 0 || delMs + 60000 >= rowUpdatedMs) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 // ============================================================================
 // ROW MAPPERS (PostgreSQL snake_case <-> TypeScript camelCase)
 // ============================================================================
 
 export function mapAppSettingsToRow(settings: AppSettings) {
+  const nowIso = new Date().toISOString();
   return {
     id: settings.id || 'default',
     app_name: settings.appName,
@@ -68,6 +123,7 @@ export function mapAppSettingsToRow(settings: AppSettings) {
     enable_alert_student_enter: Boolean(settings.enableAlertStudentEnter ?? true),
     enable_alert_student_completed: Boolean(settings.enableAlertStudentCompleted ?? true),
     enable_alert_student_tab_switch: Boolean(settings.enableAlertStudentTabSwitch ?? true),
+    updated_at: settings.updatedAt || nowIso,
   };
 }
 
@@ -96,10 +152,13 @@ export function mapRowToAppSettings(row: Record<string, unknown>): AppSettings {
     enableAlertStudentEnter: row.enable_alert_student_enter !== undefined ? Boolean(row.enable_alert_student_enter) : true,
     enableAlertStudentCompleted: row.enable_alert_student_completed !== undefined ? Boolean(row.enable_alert_student_completed) : true,
     enableAlertStudentTabSwitch: row.enable_alert_student_tab_switch !== undefined ? Boolean(row.enable_alert_student_tab_switch) : true,
+    createdAt: row.created_at ? String(row.created_at) : undefined,
+    updatedAt: row.updated_at ? String(row.updated_at) : undefined,
   };
 }
 
 export function mapClassToRow(cls: ClassRoom) {
+  const nowIso = new Date().toISOString();
   return {
     id: cls.id,
     kode_kelas: cls.kodeKelas,
@@ -110,6 +169,7 @@ export function mapClassToRow(cls: ClassRoom) {
     ruang_ujian: cls.ruangUjian,
     kapasitas: Number(cls.kapasitas),
     tahun_ajaran: cls.tahunAjaran,
+    updated_at: cls.updatedAt || nowIso,
   };
 }
 
@@ -124,20 +184,24 @@ export function mapRowToClass(row: Record<string, unknown>): ClassRoom {
     ruangUjian: String(row.ruang_ujian ?? ''),
     kapasitas: Number(row.kapasitas ?? 36),
     tahunAjaran: String(row.tahun_ajaran ?? '2026/2027'),
+    createdAt: row.created_at ? String(row.created_at) : undefined,
+    updatedAt: row.updated_at ? String(row.updated_at) : undefined,
   };
 }
 
 export function mapUserToRow(user: UserAccount): Record<string, unknown> {
+  const nowIso = new Date().toISOString();
   const row: Record<string, unknown> = {
     id: user.id,
     username: user.username,
     password: user.password || 'CBT-2026*',
     name: user.name,
-    role: user.role,
+    role: user.role === 'siswa' ? 'proktor' : user.role,
     kelas: user.kelas,
     nomor_peserta: user.nomorPeserta,
     jenis_kelamin: user.jenisKelamin,
     sekolah: user.sekolah,
+    updated_at: user.updatedAt || nowIso,
   };
   if (user.authUserId) {
     row.auth_user_id = user.authUserId;
@@ -146,15 +210,17 @@ export function mapUserToRow(user: UserAccount): Record<string, unknown> {
 }
 
 export function mapUserToRowLegacy(user: UserAccount): Record<string, unknown> {
+  const nowIso = new Date().toISOString();
   const row: Record<string, unknown> = {
     id: user.id,
     username: user.username,
     name: user.name,
-    role: user.role,
+    role: user.role === 'siswa' ? 'proktor' : user.role,
     kelas: user.kelas,
     nomor_peserta: user.nomorPeserta,
     jenis_kelamin: user.jenisKelamin,
     sekolah: user.sekolah,
+    updated_at: user.updatedAt || nowIso,
   };
   if (user.authUserId) {
     row.auth_user_id = user.authUserId;
@@ -163,6 +229,7 @@ export function mapUserToRowLegacy(user: UserAccount): Record<string, unknown> {
 }
 
 export function mapStudentToRow(student: UserAccount): Record<string, unknown> {
+  const nowIso = new Date().toISOString();
   const row: Record<string, unknown> = {
     id: student.id,
     username: student.username,
@@ -173,6 +240,7 @@ export function mapStudentToRow(student: UserAccount): Record<string, unknown> {
     nomor_peserta: student.nomorPeserta,
     jenis_kelamin: student.jenisKelamin,
     sekolah: student.sekolah,
+    updated_at: student.updatedAt || nowIso,
   };
   if (student.authUserId) {
     row.auth_user_id = student.authUserId;
@@ -193,10 +261,13 @@ export function mapRowToUser(row: Record<string, unknown>): UserAccount {
     nomorPeserta: String(row.nomor_peserta ?? ''),
     jenisKelamin: (row.jenis_kelamin as 'L' | 'P') || 'L',
     sekolah: String(row.sekolah ?? 'SMA Negeri 1 Nusantara Jakarta'),
+    createdAt: row.created_at ? String(row.created_at) : undefined,
+    updatedAt: row.updated_at ? String(row.updated_at) : undefined,
   };
 }
 
 export function mapExamToRow(exam: ExamPackage) {
+  const nowIso = new Date().toISOString();
   return {
     id: exam.id,
     code: exam.code,
@@ -216,10 +287,12 @@ export function mapExamToRow(exam: ExamPackage) {
     source_exam_id: exam.sourceExamId ?? null,
     bank_soal_name: exam.bankSoalName ?? null,
     created_at: exam.createdAt,
+    updated_at: exam.updatedAt || exam.createdAt || nowIso,
   };
 }
 
 export function mapExamToRowLegacy(exam: ExamPackage) {
+  const nowIso = new Date().toISOString();
   return {
     id: exam.id,
     code: exam.code,
@@ -233,6 +306,7 @@ export function mapExamToRowLegacy(exam: ExamPackage) {
     show_explanation_after_submit: Boolean(exam.showExplanationAfterSubmit),
     instructions: exam.instructions,
     created_at: exam.createdAt,
+    updated_at: exam.updatedAt || exam.createdAt || nowIso,
   };
 }
 
@@ -258,6 +332,7 @@ export function mapRowToExam(row: Record<string, unknown>): ExamPackage {
     sourceExamId: row.source_exam_id ? String(row.source_exam_id) : undefined,
     bankSoalName: row.bank_soal_name ? String(row.bank_soal_name) : undefined,
     createdAt: String(row.created_at ?? new Date().toISOString()),
+    updatedAt: row.updated_at ? String(row.updated_at) : String(row.created_at ?? new Date().toISOString()),
   };
 }
 
@@ -308,6 +383,7 @@ function readFileAsDataUrl(file: File): Promise<string> {
 }
 
 export function mapQuestionToRow(q: Question) {
+  const nowIso = new Date().toISOString();
   return {
     id: q.id,
     exam_id: q.examId || null,
@@ -323,10 +399,12 @@ export function mapQuestionToRow(q: Question) {
     essay_answer_key: q.essayAnswerKey ?? null,
     points: Number(q.points),
     explanation: q.explanation,
+    updated_at: q.updatedAt || nowIso,
   };
 }
 
 export function mapQuestionToRowLegacy(q: Question) {
+  const nowIso = new Date().toISOString();
   return {
     id: q.id,
     exam_id: q.examId,
@@ -340,6 +418,7 @@ export function mapQuestionToRowLegacy(q: Question) {
     correct_option: q.correctOption || 'A',
     points: Number(q.points),
     explanation: q.explanation,
+    updated_at: q.updatedAt || nowIso,
   };
 }
 
@@ -366,10 +445,13 @@ export function mapRowToQuestion(row: Record<string, unknown>): Question {
       : undefined,
     points: Number(row.points ?? 10),
     explanation: String(row.explanation ?? ''),
+    createdAt: row.created_at ? String(row.created_at) : undefined,
+    updatedAt: row.updated_at ? String(row.updated_at) : undefined,
   };
 }
 
 export function mapSessionToRow(s: ExamSession) {
+  const nowIso = new Date().toISOString();
   return {
     id: s.id,
     exam_id: s.examId,
@@ -392,6 +474,7 @@ export function mapSessionToRow(s: ExamSession) {
     wrong_count: Number(s.wrongCount),
     unanswered_count: Number(s.unansweredCount),
     total_questions: Number(s.totalQuestions),
+    updated_at: s.updatedAt || s.submittedAt || s.startedAt || nowIso,
   };
 }
 
@@ -436,6 +519,14 @@ export function mapRowToSession(row: Record<string, unknown>): ExamSession {
     wrongCount: Number(row.wrong_count ?? row.jumlah_salah ?? 0),
     unansweredCount: Number(row.unanswered_count ?? row.jumlah_kosong ?? 0),
     totalQuestions: Number(row.total_questions ?? row.total_soal ?? 0),
+    createdAt: row.created_at ? String(row.created_at) : undefined,
+    updatedAt: row.updated_at
+      ? String(row.updated_at)
+      : row.submitted_at || row.waktu_selesai
+      ? String(row.submitted_at ?? row.waktu_selesai)
+      : row.started_at || row.waktu_mulai
+      ? String(row.started_at ?? row.waktu_mulai)
+      : undefined,
   };
 }
 
@@ -772,14 +863,17 @@ export const supabaseService = {
     };
   },
 
-  async autoCreateTablesInDatabase(payload?: {
-    appSettings?: AppSettings;
-    classes: ClassRoom[];
-    users: UserAccount[];
-    exams: ExamPackage[];
-    questions: Question[];
-    sessions: ExamSession[];
-  }): Promise<{
+  async autoCreateTablesInDatabase(
+    payload?: {
+      appSettings?: AppSettings;
+      classes: ClassRoom[];
+      users: UserAccount[];
+      exams: ExamPackage[];
+      questions: Question[];
+      sessions: ExamSession[];
+    },
+    deletedRecords: DeletedRecordEntry[] = []
+  ): Promise<{
     ok: boolean;
     rpcExecuted: boolean;
     message: string;
@@ -827,7 +921,7 @@ export const supabaseService = {
 
     // 3. Sync data to all existing tables automatically
     if (payload) {
-      await this.syncAllToSupabase(payload);
+      await this.syncAllToSupabase(payload, deletedRecords);
       health = await this.checkAllTablesHealth();
     }
 
@@ -898,7 +992,7 @@ export const supabaseService = {
     }
   },
 
-  async fetchAllData(): Promise<{
+  async fetchAllData(deletedRecords: DeletedRecordEntry[] = []): Promise<{
     ok: boolean;
     message?: string;
     data?: {
@@ -938,64 +1032,216 @@ export const supabaseService = {
           ? mapRowToAppSettings(setRes.data[0] as Record<string, unknown>)
           : undefined;
 
-      // public.users khusus untuk akun aparatur (Admin, Guru, Proktor)
-      const staffList = (usrRes.data || [])
+      // 1. Filter & bersihkan classes berdasarkan tombstone deletedRecords (tanggal & waktu terakhir)
+      const rawClasses = (clsRes.data || []).map((r) =>
+        mapRowToClass(r as Record<string, unknown>)
+      );
+      const deletedClassIds: string[] = [];
+      const activeClasses = rawClasses.filter((c) => {
+        const deleted = isDeletedMoreRecently(
+          {
+            id: c.id,
+            table: 'classes',
+            identifier: c.kodeKelas,
+            secondaryIdentifier: c.namaKelas,
+            name: c.waliKelas,
+            updatedAt: c.updatedAt,
+          },
+          deletedRecords
+        );
+        if (deleted) deletedClassIds.push(c.id);
+        return !deleted;
+      });
+      if (deletedClassIds.length > 0) {
+        await supabase.from('classes').delete().in('id', deletedClassIds);
+      }
+
+      // 2. public.users khusus untuk akun aparatur (Admin, Guru, Proktor)
+      const rawStaff = (usrRes.data || [])
         .map((r) => mapRowToUser(r as Record<string, unknown>))
         .filter((u) => u.role !== 'siswa');
+      const deletedStaffIds: string[] = [];
+      const staffList = rawStaff.filter((u) => {
+        const deleted = isDeletedMoreRecently(
+          {
+            id: u.id,
+            table: 'users',
+            identifier: u.username,
+            secondaryIdentifier: u.nomorPeserta,
+            name: u.name,
+            updatedAt: u.updatedAt,
+          },
+          deletedRecords
+        );
+        if (deleted) deletedStaffIds.push(u.id);
+        return !deleted;
+      });
+      if (deletedStaffIds.length > 0) {
+        await supabase.from('users').delete().in('id', deletedStaffIds);
+      }
 
-      // public.students khusus untuk data siswa peserta ujian lengkap dengan password
-      const studentList = (!stuRes.error && stuRes.data ? stuRes.data : [])
+      // 3. public.students khusus untuk data siswa peserta ujian lengkap dengan password
+      const rawStudents = (!stuRes.error && stuRes.data ? stuRes.data : [])
         .map((r) => mapRowToUser(r as Record<string, unknown>))
         .map((s) => ({ ...s, role: 'siswa' as const }));
-
-      // Fallback: jika ada akun siswa lama di public.users yang belum masuk ke public.students
-      const legacyStudentList = (usrRes.data || [])
-        .map((r) => mapRowToUser(r as Record<string, unknown>))
-        .filter((u) => u.role === 'siswa')
-        .filter(
-          (lu) =>
-            !studentList.some(
-              (st) =>
-                st.id === lu.id ||
-                st.username.toLowerCase() === lu.username.toLowerCase() ||
-                st.nomorPeserta.toLowerCase() === lu.nomorPeserta.toLowerCase()
-            )
+      const deletedStudentIds: string[] = [];
+      const studentList = rawStudents.filter((s) => {
+        const deleted = isDeletedMoreRecently(
+          {
+            id: s.id,
+            table: 'students',
+            identifier: s.username,
+            secondaryIdentifier: s.nomorPeserta,
+            name: s.name,
+            updatedAt: s.updatedAt,
+          },
+          deletedRecords
         );
-
-      const allStudents = [...studentList, ...legacyStudentList];
-      if (legacyStudentList.length > 0) {
-        // Otomatis migrasikan akun siswa lama ke tabel public.students dan hapus dari public.users
-        await resilientUpsert(
-          supabase,
-          'students',
-          legacyStudentList.map(mapStudentToRow)
-        );
-        const legacyIds = legacyStudentList.map((l) => l.id);
-        if (legacyIds.length > 0) {
-          await supabase.from('users').delete().in('id', legacyIds);
-        }
+        if (deleted) deletedStudentIds.push(s.id);
+        return !deleted;
+      });
+      if (deletedStudentIds.length > 0) {
+        await supabase.from('exam_sessions').delete().in('student_id', deletedStudentIds);
+        await supabase.from('students').delete().in('id', deletedStudentIds);
       }
-      // Pastikan tidak ada satupun role siswa yang tertinggal di tabel public.users
+
+      const allStudents = [...studentList];
+      // Pastikan tidak ada satupun role siswa yatim yang tertinggal di tabel public.users (tanpa memasukkannya kembali ke students agar data siswa yang sudah dihapus seperti Budi tidak muncul lagi)
+      const orphanStaffStudentIds = (usrRes.data || [])
+        .map((r) => mapRowToUser(r as Record<string, unknown>))
+        .filter((u) => u.role === 'siswa' || !['admin', 'guru', 'proktor'].includes(u.role))
+        .map((u) => u.id);
+      if (orphanStaffStudentIds.length > 0) {
+        await supabase.from('users').delete().in('id', orphanStaffStudentIds);
+      }
       await supabase.from('users').delete().eq('role', 'siswa');
 
       // Gabungkan akun untuk indeks sistem di aplikasi
       const mergedUsers = [...staffList, ...allStudents];
 
-      // Gabungkan exam_sessions dan v_rekap_nilai serta integrasikan langsung dengan public.students
+      // 4. Filter & bersihkan exams berdasarkan deletedRecords
+      const rawExams = (exmRes.data || []).map((r) =>
+        mapRowToExam(r as Record<string, unknown>)
+      );
+      const deletedExamIds: string[] = [];
+      const activeExams = rawExams.filter((ex) => {
+        const deleted = isDeletedMoreRecently(
+          {
+            id: ex.id,
+            table: 'exams',
+            identifier: ex.code,
+            name: ex.title,
+            updatedAt: ex.updatedAt,
+          },
+          deletedRecords
+        );
+        if (deleted) deletedExamIds.push(ex.id);
+        return !deleted;
+      });
+      if (deletedExamIds.length > 0) {
+        await supabase.from('exams').delete().in('id', deletedExamIds);
+      }
+
+      // 5. Filter & bersihkan questions berdasarkan deletedRecords
+      const rawQuestions = (qstRes.data || []).map((r) =>
+        mapRowToQuestion(r as Record<string, unknown>)
+      );
+      const deletedQuestionIds: string[] = [];
+      const activeQuestions = rawQuestions.filter((q) => {
+        const deleted = isDeletedMoreRecently(
+          {
+            id: q.id,
+            table: 'questions',
+            updatedAt: q.updatedAt,
+          },
+          deletedRecords
+        );
+        if (deleted) deletedQuestionIds.push(q.id);
+        return !deleted;
+      });
+      if (deletedQuestionIds.length > 0) {
+        await supabase.from('questions').delete().in('id', deletedQuestionIds);
+      }
+
+      // 6. Gabungkan exam_sessions dan v_rekap_nilai serta integrasikan langsung dengan public.students
+      //    Hapus sesi yatim apabila siswanya telah dihapus!
       const rawSessions = (sesRes.data || []).map((r) =>
         mapRowToSession(r as Record<string, unknown>)
       );
       const sessionMap = new Map<string, ExamSession>();
+      const deletedOrOrphanSessionIds: string[] = [];
+
       for (const s of rawSessions) {
-        const { session: integrated } = integrateSessionWithStudents(s, allStudents);
+        const isSesDeleted =
+          isDeletedMoreRecently(
+            {
+              id: s.id,
+              table: 'exam_sessions',
+              identifier: s.studentUsername,
+              secondaryIdentifier: s.studentNomorPeserta,
+              name: s.studentName,
+              updatedAt: s.updatedAt,
+            },
+            deletedRecords
+          ) ||
+          isDeletedMoreRecently(
+            {
+              id: s.studentId,
+              table: 'students',
+              identifier: s.studentUsername,
+              secondaryIdentifier: s.studentNomorPeserta,
+              name: s.studentName,
+              updatedAt: s.updatedAt,
+            },
+            deletedRecords
+          );
+
+        const { session: integrated, matchedStudent } = integrateSessionWithStudents(
+          s,
+          allStudents
+        );
+
+        if (isSesDeleted || (allStudents.length > 0 && !matchedStudent)) {
+          deletedOrOrphanSessionIds.push(s.id);
+          continue;
+        }
         sessionMap.set(integrated.id, integrated);
       }
 
-      // Jika terdapat baris di v_rekap_nilai yang memperkaya data siswa / belum masuk ke map
+      if (deletedOrOrphanSessionIds.length > 0) {
+        await supabase.from('exam_sessions').delete().in('id', deletedOrOrphanSessionIds);
+      }
+
+      // Jika terdapat baris di v_rekap_nilai yang memperkaya data siswa (hanya untuk siswa yang masih aktif di allStudents)
       if (!rekapRes.error && Array.isArray(rekapRes.data)) {
         for (const r of rekapRes.data) {
           const mappedRekap = mapRowToSession(r as Record<string, unknown>);
-          if (!mappedRekap.id) continue;
+          if (!mappedRekap.id || deletedOrOrphanSessionIds.includes(mappedRekap.id)) continue;
+          const isSesDeleted =
+            isDeletedMoreRecently(
+              {
+                id: mappedRekap.id,
+                table: 'exam_sessions',
+                identifier: mappedRekap.studentUsername,
+                secondaryIdentifier: mappedRekap.studentNomorPeserta,
+                name: mappedRekap.studentName,
+                updatedAt: mappedRekap.updatedAt,
+              },
+              deletedRecords
+            ) ||
+            isDeletedMoreRecently(
+              {
+                id: mappedRekap.studentId,
+                table: 'students',
+                identifier: mappedRekap.studentUsername,
+                secondaryIdentifier: mappedRekap.studentNomorPeserta,
+                name: mappedRekap.studentName,
+                updatedAt: mappedRekap.updatedAt,
+              },
+              deletedRecords
+            );
+          if (isSesDeleted) continue;
+
           const existing = sessionMap.get(mappedRekap.id);
           if (existing) {
             const { session: enriched } = integrateSessionWithStudents(
@@ -1013,11 +1259,13 @@ export const supabaseService = {
             );
             sessionMap.set(enriched.id, enriched);
           } else {
-            const { session: integrated } = integrateSessionWithStudents(
+            const { session: integrated, matchedStudent } = integrateSessionWithStudents(
               mappedRekap,
               allStudents
             );
-            sessionMap.set(integrated.id, integrated);
+            if (matchedStudent) {
+              sessionMap.set(integrated.id, integrated);
+            }
           }
         }
       }
@@ -1026,12 +1274,10 @@ export const supabaseService = {
         ok: true,
         data: {
           appSettings,
-          classes: (clsRes.data || []).map((r) => mapRowToClass(r as Record<string, unknown>)),
+          classes: activeClasses,
           users: mergedUsers,
-          exams: (exmRes.data || []).map((r) => mapRowToExam(r as Record<string, unknown>)),
-          questions: (qstRes.data || []).map((r) =>
-            mapRowToQuestion(r as Record<string, unknown>)
-          ),
+          exams: activeExams,
+          questions: activeQuestions,
           sessions: Array.from(sessionMap.values()),
         },
       };
@@ -1043,14 +1289,28 @@ export const supabaseService = {
     }
   },
 
-  async syncAllToSupabase(payload: {
-    appSettings?: AppSettings;
-    classes: ClassRoom[];
-    users: UserAccount[];
-    exams: ExamPackage[];
-    questions: Question[];
-    sessions: ExamSession[];
-  }): Promise<{ ok: boolean; message: string }> {
+  async syncAllToSupabase(
+    payload: {
+      appSettings?: AppSettings;
+      classes: ClassRoom[];
+      users: UserAccount[];
+      exams: ExamPackage[];
+      questions: Question[];
+      sessions: ExamSession[];
+    },
+    deletedRecords: DeletedRecordEntry[] = []
+  ): Promise<{
+    ok: boolean;
+    message: string;
+    reconciledData?: {
+      appSettings?: AppSettings;
+      classes: ClassRoom[];
+      users: UserAccount[];
+      exams: ExamPackage[];
+      questions: Question[];
+      sessions: ExamSession[];
+    };
+  }> {
     if (!supabase) {
       return {
         ok: false,
@@ -1059,89 +1319,431 @@ export const supabaseService = {
     }
 
     try {
-      // 0. Upsert app_settings if table exists
-      if (payload.appSettings) {
-        await resilientUpsert(supabase, 'app_settings', [mapAppSettingsToRow(payload.appSettings)]);
+      // Ambil kondisi terkini di Supabase untuk rekonsiliasi berbasis timestamp (updated_at) & pembersihan data terhapus
+      const [remSetRes, remClsRes, remUsrRes, remStuRes, remExmRes, remQstRes, remSesRes] =
+        await Promise.all([
+          supabase.from('app_settings').select('*').limit(1),
+          supabase.from('classes').select('*'),
+          supabase.from('users').select('*'),
+          supabase.from('students').select('*'),
+          supabase.from('exams').select('*'),
+          supabase.from('questions').select('*'),
+          supabase.from('exam_sessions').select('*'),
+        ]);
+
+      // 0. Rekonsiliasi app_settings berdasarkan updated_at terakhir
+      let finalAppSettings = payload.appSettings;
+      if (finalAppSettings) {
+        if (!remSetRes.error && remSetRes.data && remSetRes.data.length > 0) {
+          const remoteSet = mapRowToAppSettings(remSetRes.data[0] as Record<string, unknown>);
+          if (parseTimestampMs(remoteSet.updatedAt) > parseTimestampMs(finalAppSettings.updatedAt)) {
+            finalAppSettings = remoteSet;
+          }
+        }
+        // Jangan auto-insert jika data sudah dihapus (meskipun app_settings biasanya tidak dihapus, kita terapkan pola yang konsisten)
+        await resilientUpsert(supabase, 'app_settings', [mapAppSettingsToRow(finalAppSettings)]);
       }
 
-      // 1. Upsert classes
-      if (payload.classes.length > 0) {
+      // 1. Rekonsiliasi classes berdasarkan updated_at terakhir & hapus kelas yang sudah dihapus
+      const remoteClasses = (remClsRes.data || []).map((r) =>
+        mapRowToClass(r as Record<string, unknown>)
+      );
+      const localClasses = payload.classes.filter(
+        (c) =>
+          !isDeletedMoreRecently(
+            {
+              id: c.id,
+              table: 'classes',
+              identifier: c.kodeKelas,
+              secondaryIdentifier: c.namaKelas,
+              name: c.waliKelas,
+              updatedAt: c.updatedAt,
+            },
+            deletedRecords
+          )
+      );
+      const localClassIdSet = new Set(localClasses.map((c) => c.id));
+      const classIdsToDelete = remoteClasses
+        .filter(
+          (rc) =>
+            !localClassIdSet.has(rc.id) ||
+            isDeletedMoreRecently(
+              {
+                id: rc.id,
+                table: 'classes',
+                identifier: rc.kodeKelas,
+                secondaryIdentifier: rc.namaKelas,
+                name: rc.waliKelas,
+                updatedAt: rc.updatedAt,
+              },
+              deletedRecords
+            )
+        )
+        .map((rc) => rc.id);
+      if (classIdsToDelete.length > 0) {
+        await supabase.from('classes').delete().in('id', classIdsToDelete);
+      }
+
+      const finalClasses = localClasses.map((lc) => {
+        const rem = remoteClasses.find((rc) => rc.id === lc.id);
+        if (rem && parseTimestampMs(rem.updatedAt) > parseTimestampMs(lc.updatedAt)) {
+          return rem;
+        }
+        return lc;
+      });
+      if (finalClasses.length > 0) {
         const clsRes = await resilientUpsert(
           supabase,
           'classes',
-          payload.classes.map(mapClassToRow)
+          finalClasses.map(mapClassToRow)
         );
         if (!clsRes.ok) throw new Error(`Tabel classes: ${clsRes.error}`);
       }
 
-      // 2. Upsert public.students (Khusus Data Siswa Peserta Ujian & Password Siswa)
-      const studentOnly = payload.users.filter((u) => u.role === 'siswa');
-      if (studentOnly.length > 0) {
+      // 2. Rekonsiliasi public.students berdasarkan updated_at terakhir & hapus siswa yang sudah dihapus
+      const remoteStudents = (remStuRes.data || []).map((r) => ({
+        ...mapRowToUser(r as Record<string, unknown>),
+        role: 'siswa' as const,
+      }));
+      const studentOnly = payload.users
+        .filter((u) => u.role === 'siswa')
+        .filter(
+          (st) =>
+            !isDeletedMoreRecently(
+              {
+                id: st.id,
+                table: 'students',
+                identifier: st.username,
+                secondaryIdentifier: st.nomorPeserta,
+                name: st.name,
+                updatedAt: st.updatedAt,
+              },
+              deletedRecords
+            )
+        );
+
+      const localStuIdSet = new Set(studentOnly.map((s) => s.id));
+      const localStuUsernames = new Set(studentOnly.map((s) => s.username.trim().toLowerCase()));
+      const studentIdsToDelete = remoteStudents
+        .filter(
+          (rs) =>
+            (!localStuIdSet.has(rs.id) &&
+              !localStuUsernames.has(rs.username.trim().toLowerCase())) ||
+            isDeletedMoreRecently(
+              {
+                id: rs.id,
+                table: 'students',
+                identifier: rs.username,
+                secondaryIdentifier: rs.nomorPeserta,
+                name: rs.name,
+                updatedAt: rs.updatedAt,
+              },
+              deletedRecords
+            )
+        )
+        .map((rs) => rs.id);
+
+      if (studentIdsToDelete.length > 0) {
+        await supabase.from('exam_sessions').delete().in('student_id', studentIdsToDelete);
+        await supabase.from('students').delete().in('id', studentIdsToDelete);
+      }
+
+      const finalStudents = studentOnly.map((ls) => {
+        const rem = remoteStudents.find(
+          (rs) =>
+            rs.id === ls.id ||
+            rs.username.trim().toLowerCase() === ls.username.trim().toLowerCase()
+        );
+        if (rem && parseTimestampMs(rem.updatedAt) > parseTimestampMs(ls.updatedAt)) {
+          return { ...rem, role: 'siswa' as const };
+        }
+        return ls;
+      });
+
+      if (finalStudents.length > 0) {
         const stuRes = await resilientUpsert(
           supabase,
           'students',
-          studentOnly.map(mapStudentToRow)
+          finalStudents.map(mapStudentToRow)
         );
         if (!stuRes.ok) {
           console.warn('Peringatan tabel students:', stuRes.error);
         }
       }
 
-      // 3. Upsert public.users (Khusus Akun Aparatur: Admin, Guru, Proktor)
-      const staffOnly = payload.users.filter((u) => u.role !== 'siswa');
-      if (staffOnly.length > 0) {
+      // 3. Rekonsiliasi public.users (Khusus Akun Aparatur: Admin, Guru, Proktor) & bersihkan siswa/user terhapus
+      const remoteStaff = (remUsrRes.data || []).map((r) =>
+        mapRowToUser(r as Record<string, unknown>)
+      );
+      const staffOnly = payload.users
+        .filter((u) => u.role !== 'siswa')
+        .filter(
+          (stf) =>
+            !isDeletedMoreRecently(
+              {
+                id: stf.id,
+                table: 'users',
+                identifier: stf.username,
+                secondaryIdentifier: stf.nomorPeserta,
+                name: stf.name,
+                updatedAt: stf.updatedAt,
+              },
+              deletedRecords
+            )
+        );
+
+      const localStaffIdSet = new Set(staffOnly.map((u) => u.id));
+      const staffIdsToDelete = remoteStaff
+        .filter(
+          (ru) =>
+            ru.role === 'siswa' ||
+            !localStaffIdSet.has(ru.id) ||
+            isDeletedMoreRecently(
+              {
+                id: ru.id,
+                table: 'users',
+                identifier: ru.username,
+                secondaryIdentifier: ru.nomorPeserta,
+                name: ru.name,
+                updatedAt: ru.updatedAt,
+              },
+              deletedRecords
+            )
+        )
+        .map((ru) => ru.id);
+
+      if (staffIdsToDelete.length > 0) {
+        await supabase.from('users').delete().in('id', staffIdsToDelete);
+      }
+      await supabase.from('users').delete().eq('role', 'siswa');
+
+      const finalStaff = staffOnly.map((lu) => {
+        const rem = remoteStaff.find(
+          (ru) => ru.id === lu.id && ru.role !== 'siswa'
+        );
+        if (rem && parseTimestampMs(rem.updatedAt) > parseTimestampMs(lu.updatedAt)) {
+          return rem;
+        }
+        return lu;
+      });
+
+      if (finalStaff.length > 0) {
         const usrRes = await resilientUpsert(
           supabase,
           'users',
-          staffOnly.map(mapUserToRow)
+          finalStaff.map(mapUserToRow)
         );
         if (!usrRes.ok) {
           console.warn('Peringatan tabel users:', usrRes.error);
         }
       }
-      // Bersihkan data siswa yang terlanjur masuk ke tabel users
-      await supabase.from('users').delete().eq('role', 'siswa');
-      if (studentOnly.length > 0) {
-        const studentIds = studentOnly.map((s) => s.id);
-        if (studentIds.length > 0) {
-          await supabase.from('users').delete().in('id', studentIds);
-        }
+
+      // 4. Rekonsiliasi exams berdasarkan updated_at terakhir & hapus ujian terhapus
+      const remoteExams = (remExmRes.data || []).map((r) =>
+        mapRowToExam(r as Record<string, unknown>)
+      );
+      const localExams = payload.exams.filter(
+        (ex) =>
+          !isDeletedMoreRecently(
+            {
+              id: ex.id,
+              table: 'exams',
+              identifier: ex.code,
+              name: ex.title,
+              updatedAt: ex.updatedAt,
+            },
+            deletedRecords
+          )
+      );
+      const localExamIdSet = new Set(localExams.map((e) => e.id));
+      const examIdsToDelete = remoteExams
+        .filter(
+          (re) =>
+            !localExamIdSet.has(re.id) ||
+            isDeletedMoreRecently(
+              {
+                id: re.id,
+                table: 'exams',
+                identifier: re.code,
+                name: re.title,
+                updatedAt: re.updatedAt,
+              },
+              deletedRecords
+            )
+        )
+        .map((re) => re.id);
+      if (examIdsToDelete.length > 0) {
+        await supabase.from('exams').delete().in('id', examIdsToDelete);
       }
 
-      // 4. Upsert exams (Paket & Jadwal Ujian)
-      if (payload.exams.length > 0) {
+      const finalExams = localExams.map((le) => {
+        const rem = remoteExams.find((re) => re.id === le.id);
+        if (rem && parseTimestampMs(rem.updatedAt) > parseTimestampMs(le.updatedAt)) {
+          return rem;
+        }
+        return le;
+      });
+      if (finalExams.length > 0) {
         const exmRes = await resilientUpsert(
           supabase,
           'exams',
-          payload.exams.map(mapExamToRow)
+          finalExams.map(mapExamToRow)
         );
         if (!exmRes.ok) throw new Error(`Tabel exams: ${exmRes.error}`);
       }
 
-      // 5. Upsert questions (Bank Soal & Kunci)
-      if (payload.questions.length > 0) {
+      // 5. Rekonsiliasi questions berdasarkan updated_at terakhir & hapus soal terhapus
+      const remoteQuestions = (remQstRes.data || []).map((r) =>
+        mapRowToQuestion(r as Record<string, unknown>)
+      );
+      const localQuestions = payload.questions.filter(
+        (q) =>
+          !isDeletedMoreRecently(
+            {
+              id: q.id,
+              table: 'questions',
+              updatedAt: q.updatedAt,
+            },
+            deletedRecords
+          )
+      );
+      const localQuestionIdSet = new Set(localQuestions.map((q) => q.id));
+      const questionIdsToDelete = remoteQuestions
+        .filter(
+          (rq) =>
+            !localQuestionIdSet.has(rq.id) ||
+            isDeletedMoreRecently(
+              {
+                id: rq.id,
+                table: 'questions',
+                updatedAt: rq.updatedAt,
+              },
+              deletedRecords
+            )
+        )
+        .map((rq) => rq.id);
+      if (questionIdsToDelete.length > 0) {
+        await supabase.from('questions').delete().in('id', questionIdsToDelete);
+      }
+
+      const finalQuestions = localQuestions.map((lq) => {
+        const rem = remoteQuestions.find((rq) => rq.id === lq.id);
+        if (rem && parseTimestampMs(rem.updatedAt) > parseTimestampMs(lq.updatedAt)) {
+          return rem;
+        }
+        return lq;
+      });
+      if (finalQuestions.length > 0) {
         const qstRes = await resilientUpsert(
           supabase,
           'questions',
-          payload.questions.map(mapQuestionToRow)
+          finalQuestions.map(mapQuestionToRow)
         );
         if (!qstRes.ok) throw new Error(`Tabel questions: ${qstRes.error}`);
       }
 
-      // 6. Upsert exam_sessions (Data Nilai & Sesi Siswa Terintegrasi Tabel public.students & v_rekap_nilai)
-      if (payload.sessions.length > 0) {
+      // 6. Rekonsiliasi exam_sessions berdasarkan updated_at terakhir & hapus sesi dari siswa yang sudah dihapus
+      const remoteSessions = (remSesRes.data || []).map((r) =>
+        mapRowToSession(r as Record<string, unknown>)
+      );
+      const validLocalSessions = payload.sessions.filter((s) => {
+        const isDeleted =
+          isDeletedMoreRecently(
+            {
+              id: s.id,
+              table: 'exam_sessions',
+              identifier: s.studentUsername,
+              secondaryIdentifier: s.studentNomorPeserta,
+              name: s.studentName,
+              updatedAt: s.updatedAt,
+            },
+            deletedRecords
+          ) ||
+          isDeletedMoreRecently(
+            {
+              id: s.studentId,
+              table: 'students',
+              identifier: s.studentUsername,
+              secondaryIdentifier: s.studentNomorPeserta,
+              name: s.studentName,
+              updatedAt: s.updatedAt,
+            },
+            deletedRecords
+          );
+        if (isDeleted) return false;
+        const matched = findMatchingStudentForSession(s, finalStudents);
+        return Boolean(matched);
+      });
+
+      const localSesIdSet = new Set(validLocalSessions.map((s) => s.id));
+      const sessionIdsToDelete = remoteSessions
+        .filter((rs) => {
+          const matchedStu = findMatchingStudentForSession(rs, finalStudents);
+          return (
+            !localSesIdSet.has(rs.id) ||
+            !matchedStu ||
+            isDeletedMoreRecently(
+              {
+                id: rs.id,
+                table: 'exam_sessions',
+                identifier: rs.studentUsername,
+                secondaryIdentifier: rs.studentNomorPeserta,
+                name: rs.studentName,
+                updatedAt: rs.updatedAt,
+              },
+              deletedRecords
+            ) ||
+            isDeletedMoreRecently(
+              {
+                id: rs.studentId,
+                table: 'students',
+                identifier: rs.studentUsername,
+                secondaryIdentifier: rs.studentNomorPeserta,
+                name: rs.studentName,
+                updatedAt: rs.updatedAt,
+              },
+              deletedRecords
+            )
+          );
+        })
+        .map((rs) => rs.id);
+
+      if (sessionIdsToDelete.length > 0) {
+        await supabase.from('exam_sessions').delete().in('id', sessionIdsToDelete);
+      }
+
+      const finalSessionsToSync = validLocalSessions.map((ls) => {
+        const rem = remoteSessions.find((rs) => rs.id === ls.id);
+        if (rem && parseTimestampMs(rem.updatedAt) > parseTimestampMs(ls.updatedAt)) {
+          return rem;
+        }
+        return ls;
+      });
+
+      let syncedSessionsResult: ExamSession[] = finalSessionsToSync;
+      if (finalSessionsToSync.length > 0) {
         const batchRes = await this.upsertSessionsBatch(
-          payload.sessions,
-          payload.users
+          finalSessionsToSync,
+          [...finalStaff, ...finalStudents],
+          deletedRecords
         );
         if (!batchRes.ok && batchRes.error) {
           throw new Error(`Tabel exam_sessions: ${batchRes.error}`);
         }
+        syncedSessionsResult = batchRes.syncedSessions;
       }
 
       return {
         ok: true,
-        message: `Berhasil menyinkronkan pengaturan aplikasi, ${payload.classes.length} kelas, ${studentOnly.length} siswa ke tabel students, ${staffOnly.length} staf ke tabel users, ${payload.exams.length} paket ujian, ${payload.questions.length} butir soal, dan ${payload.sessions.length} data nilai ke exam_sessions & v_rekap_nilai.`,
+        message: `Sinkronisasi mutakhir berhasil (berdasarkan timestamp updated_at terakhir): ${finalClasses.length} kelas, ${finalStudents.length} siswa (students), ${finalStaff.length} aparatur (users), ${finalExams.length} ujian, ${finalQuestions.length} soal, dan ${syncedSessionsResult.length} nilai ujian.`,
+        reconciledData: {
+          appSettings: finalAppSettings,
+          classes: finalClasses,
+          users: [...finalStaff, ...finalStudents],
+          exams: finalExams,
+          questions: finalQuestions,
+          sessions: syncedSessionsResult,
+        },
       };
     } catch (err) {
       return {
@@ -1165,9 +1767,15 @@ export const supabaseService = {
     await resilientUpsert(supabase, 'classes', [mapClassToRow(cls)]);
   },
 
-  async deleteClass(id: string) {
+  async deleteClass(id: string, clsHint?: Partial<ClassRoom>) {
     if (!supabase) return;
     await supabase.from('classes').delete().eq('id', id);
+    if (clsHint?.kodeKelas) {
+      await supabase.from('classes').delete().eq('kode_kelas', clsHint.kodeKelas);
+    }
+    if (clsHint?.namaKelas) {
+      await supabase.from('classes').delete().eq('nama_kelas', clsHint.namaKelas);
+    }
   },
 
   async upsertUser(user: UserAccount) {
@@ -1176,7 +1784,8 @@ export const supabaseService = {
       await supabase.from('users').delete().eq('id', user.id);
       await resilientUpsert(supabase, 'students', [mapStudentToRow(user)]);
     } else {
-      await supabase.from('users').delete().eq('id', user.id); // pastikan tidak ada duplikasi ID jika role berubah
+      await supabase.from('users').delete().eq('id', user.id);
+      await supabase.from('students').delete().eq('id', user.id);
       await resilientUpsert(supabase, 'users', [mapUserToRow(user)]);
     }
   },
@@ -1232,20 +1841,50 @@ export const supabaseService = {
     return null;
   },
 
-  async deleteUser(id: string) {
+  async deleteUser(id: string, userHint?: Partial<UserAccount>) {
     if (!supabase) return;
     try {
-      await supabase.from('exam_sessions').delete().eq('student_id', id);
-      await Promise.all([
+      const tasks: PromiseLike<unknown>[] = [
+        supabase.from('exam_sessions').delete().eq('student_id', id),
         supabase.from('users').delete().eq('id', id),
         supabase.from('students').delete().eq('id', id),
-      ]);
+      ];
+      if (userHint?.username) {
+        const cleanU = userHint.username.trim();
+        if (cleanU) {
+          tasks.push(
+            supabase.from('exam_sessions').delete().ilike('student_username', cleanU),
+            supabase.from('users').delete().ilike('username', cleanU),
+            supabase.from('students').delete().ilike('username', cleanU)
+          );
+        }
+      }
+      if (userHint?.nomorPeserta) {
+        const cleanNo = userHint.nomorPeserta.trim();
+        if (cleanNo) {
+          tasks.push(
+            supabase.from('exam_sessions').delete().ilike('student_nomor_peserta', cleanNo),
+            supabase.from('users').delete().ilike('nomor_peserta', cleanNo),
+            supabase.from('students').delete().ilike('nomor_peserta', cleanNo)
+          );
+        }
+      }
+      if (userHint?.name && userHint.role === 'siswa') {
+        const cleanName = userHint.name.trim();
+        if (cleanName) {
+          tasks.push(
+            supabase.from('exam_sessions').delete().ilike('student_name', cleanName),
+            supabase.from('students').delete().ilike('name', cleanName)
+          );
+        }
+      }
+      await Promise.all(tasks);
     } catch (err) {
       console.warn('deleteUser error:', err);
     }
   },
 
-  async bulkDeleteUsers(ids: string[]) {
+  async bulkDeleteUsers(ids: string[], userHints?: UserAccount[]) {
     if (!supabase || ids.length === 0) return;
     try {
       await supabase.from('exam_sessions').delete().in('student_id', ids);
@@ -1253,6 +1892,24 @@ export const supabaseService = {
         supabase.from('users').delete().in('id', ids),
         supabase.from('students').delete().in('id', ids),
       ]);
+      if (userHints && userHints.length > 0) {
+        const usernames = userHints.map((u) => u.username.trim()).filter(Boolean);
+        const nomorPesertas = userHints.map((u) => u.nomorPeserta.trim()).filter(Boolean);
+        if (usernames.length > 0) {
+          await Promise.all([
+            supabase.from('exam_sessions').delete().in('student_username', usernames),
+            supabase.from('users').delete().in('username', usernames),
+            supabase.from('students').delete().in('username', usernames),
+          ]);
+        }
+        if (nomorPesertas.length > 0) {
+          await Promise.all([
+            supabase.from('exam_sessions').delete().in('student_nomor_peserta', nomorPesertas),
+            supabase.from('users').delete().in('nomor_peserta', nomorPesertas),
+            supabase.from('students').delete().in('nomor_peserta', nomorPesertas),
+          ]);
+        }
+      }
     } catch (err) {
       console.warn('bulkDeleteUsers error:', err);
     }
@@ -1263,50 +1920,52 @@ export const supabaseService = {
       return { ok: false, purgedCount: 0, message: 'Supabase belum dikonfigurasi.' };
     }
     try {
-      const { data: orphaned, error: fetchErr } = await supabase
-        .from('users')
-        .select('*')
-        .eq('role', 'siswa');
-
+      const { data: allUsers, error: fetchErr } = await supabase.from('users').select('*');
       if (fetchErr) {
         return { ok: false, purgedCount: 0, message: fetchErr.message };
       }
 
-      if (!orphaned || orphaned.length === 0) {
-        const { data: allUsers } = await supabase.from('users').select('*');
-        const invalidStaff = (allUsers || []).filter(
-          (u: Record<string, unknown>) => !['admin', 'guru', 'proktor'].includes(String(u.role ?? ''))
-        );
-        if (!invalidStaff || invalidStaff.length === 0) {
-          return { ok: true, purgedCount: 0, message: 'Tabel users bersih dari data siswa atau role invalid.' };
-        }
-        let purged = 0;
-        for (const st of invalidStaff) {
-          const userObj = mapRowToUser(st);
-          await resilientUpsert(supabase, 'students', [mapStudentToRow(userObj)]);
-          await supabase.from('users').delete().eq('id', userObj.id);
-          purged++;
-        }
-        return {
-          ok: true,
-          purgedCount: purged,
-          message: `Berhasil membersihkan dan memindahkan ${purged} data yatim dari tabel users ke students.`,
-        };
-      }
+      const invalidUsers = (allUsers || []).filter(
+        (u: Record<string, unknown>) => !['admin', 'guru', 'proktor'].includes(String(u.role ?? ''))
+      );
+      const invalidIds = invalidUsers.map((u: Record<string, unknown>) => String(u.id ?? '')).filter(Boolean);
 
-      let count = 0;
-      for (const st of orphaned) {
-        const userObj = mapRowToUser(st);
-        await resilientUpsert(supabase, 'students', [mapStudentToRow(userObj)]);
-        await supabase.from('users').delete().eq('id', userObj.id);
-        count++;
+      if (invalidIds.length > 0) {
+        await supabase.from('users').delete().in('id', invalidIds);
       }
       await supabase.from('users').delete().eq('role', 'siswa');
 
+      // Bersihkan juga sesi ujian yatim di exam_sessions yang siswanya sudah dihapus dari tabel students
+      const [{ data: stuRows }, { data: sesRows }] = await Promise.all([
+        supabase.from('students').select('*'),
+        supabase.from('exam_sessions').select('*'),
+      ]);
+      const activeStudents = (stuRows || []).map((r) => ({
+        ...mapRowToUser(r as Record<string, unknown>),
+        role: 'siswa' as const,
+      }));
+      const orphanSessionIds = (sesRows || [])
+        .map((r) => mapRowToSession(r as Record<string, unknown>))
+        .filter((s) => !findMatchingStudentForSession(s, activeStudents))
+        .map((s) => s.id);
+
+      if (orphanSessionIds.length > 0) {
+        await supabase.from('exam_sessions').delete().in('id', orphanSessionIds);
+      }
+
+      const totalPurged = invalidIds.length + orphanSessionIds.length;
+      if (totalPurged === 0) {
+        return {
+          ok: true,
+          purgedCount: 0,
+          message: 'Tabel users dan exam_sessions bersih dari data siswa yatim atau role invalid.',
+        };
+      }
+
       return {
         ok: true,
-        purgedCount: count,
-        message: `Berhasil membersihkan ${count} data siswa yatim yang tersimpan di tabel users dan memindahkannya ke tabel students.`,
+        purgedCount: totalPurged,
+        message: `Berhasil membersihkan permanen ${invalidIds.length} data siswa yatim di tabel users dan ${orphanSessionIds.length} sesi ujian yatim.`,
       };
     } catch (err) {
       return {
@@ -1324,6 +1983,7 @@ export const supabaseService = {
 
   async deleteExam(id: string) {
     if (!supabase) return;
+    await supabase.from('exam_sessions').delete().eq('exam_id', id);
     await supabase.from('exams').delete().eq('id', id);
   },
 
@@ -1354,7 +2014,10 @@ export const supabaseService = {
       };
     }
 
-    let resolvedSession: ExamSession = { ...s };
+    let resolvedSession: ExamSession = {
+      ...s,
+      updatedAt: s.updatedAt || new Date().toISOString(),
+    };
 
     try {
       // 1. Cari data siswa di tabel public.students agar student_id terintegrasi dengan v_rekap_nilai
@@ -1390,61 +2053,21 @@ export const supabaseService = {
             targetStudentAccount.nomorPeserta ||
             resolvedSession.studentNomorPeserta,
         };
-      } else {
-        // Jika siswa belum ada di public.students, daftarkan otomatis ke public.students
-        targetStudentAccount = studentContext
-          ? { ...studentContext, role: 'siswa' }
-          : {
-              id: s.studentId || `usr-siswa-${Date.now()}`,
-              username: s.studentUsername || s.studentId,
-              password: `CBT-${(s.studentNomorPeserta || '2026').slice(-3)}*`,
-              name: s.studentName || 'Peserta Didik CBT',
-              role: 'siswa',
-              kelas: s.studentKelas || 'XII MIPA 1',
-              nomorPeserta:
-                s.studentNomorPeserta ||
-                `26-01-0104-${Date.now().toString().slice(-3)}`,
-              jenisKelamin: 'L',
-              sekolah: 'SMA Negeri 1 Nusantara Jakarta',
-            };
+      } else if (studentContext) {
+        // Hanya daftarkan ke public.students apabila ada konteks siswa aktif (bukan sesi yatim dari siswa yang sudah dihapus)
+        targetStudentAccount = { ...studentContext, role: 'siswa' };
         await resilientUpsert(supabase, 'students', [
           mapStudentToRow(targetStudentAccount),
         ]);
       }
 
-      // 2. Upsert ke tabel exam_sessions
+      // 2. Upsert ke tabel exam_sessions (JANGAN PERNAH memasukkan role siswa ke public.users!)
       let sesRes = await resilientUpsert(supabase, 'exam_sessions', [
         mapSessionToRow(resolvedSession),
       ]);
 
-      // 3. Fallback: Jika database masih memiliki constraint FK lama (exam_sessions.student_id -> public.users.id)
-      //    pastikan baris siswa juga di-upsert ke public.users dan perbaiki FK via RPC bila tersedia
       if (!sesRes.ok) {
-        await resilientUpsert(supabase, 'users', [
-          mapStudentToRow(targetStudentAccount),
-        ]);
-
-        // Cek apakah di public.users sudah ada username/nomor_peserta yang sama dengan ID berbeda
-        const { data: legacyUsr } = await supabase
-          .from('users')
-          .select('*')
-          .or(orConditions.join(','))
-          .limit(1);
-
-        if (legacyUsr && legacyUsr.length > 0) {
-          const usrRow = legacyUsr[0] as Record<string, unknown>;
-          const legacyId = String(usrRow.id);
-          // Pastikan di public.students juga tersedia agar v_rekap_nilai tetap terintegrasi
-          await resilientUpsert(supabase, 'students', [
-            mapStudentToRow({ ...targetStudentAccount, id: legacyId }),
-          ]);
-          resolvedSession = {
-            ...resolvedSession,
-            studentId: legacyId,
-          };
-        }
-
-        // Coba jalankan perbaikan DDL untuk FK & v_rekap_nilai secara otomatis di latar belakang
+        // Coba jalankan perbaikan DDL untuk FK -> public.students secara otomatis via RPC
         try {
           await supabase.rpc('exec_sql', { sql: REKAP_NILAI_MIGRATION_SQL });
         } catch {
@@ -1472,7 +2095,8 @@ export const supabaseService = {
 
   async upsertSessionsBatch(
     sessionsList: ExamSession[],
-    knownUsers: UserAccount[] = []
+    knownUsers: UserAccount[] = [],
+    deletedRecords: DeletedRecordEntry[] = []
   ): Promise<{
     ok: boolean;
     syncedSessions: ExamSession[];
@@ -1492,10 +2116,25 @@ export const supabaseService = {
     try {
       // Ambil daftar siswa terkini dari public.students untuk memastikan relasi student_id akurat
       const { data: dbStudentsData } = await supabase.from('students').select('*');
-      const dbStudents: UserAccount[] = (dbStudentsData || []).map((r) => ({
-        ...mapRowToUser(r as Record<string, unknown>),
-        role: 'siswa' as const,
-      }));
+      const dbStudents: UserAccount[] = (dbStudentsData || [])
+        .map((r) => ({
+          ...mapRowToUser(r as Record<string, unknown>),
+          role: 'siswa' as const,
+        }))
+        .filter(
+          (st) =>
+            !isDeletedMoreRecently(
+              {
+                id: st.id,
+                table: 'students',
+                identifier: st.username,
+                secondaryIdentifier: st.nomorPeserta,
+                name: st.name,
+                updatedAt: st.updatedAt,
+              },
+              deletedRecords
+            )
+        );
 
       const combinedStudents = [
         ...dbStudents,
@@ -1503,6 +2142,17 @@ export const supabaseService = {
           .filter((u) => u.role === 'siswa')
           .filter(
             (ku) =>
+              !isDeletedMoreRecently(
+                {
+                  id: ku.id,
+                  table: 'students',
+                  identifier: ku.username,
+                  secondaryIdentifier: ku.nomorPeserta,
+                  name: ku.name,
+                  updatedAt: ku.updatedAt,
+                },
+                deletedRecords
+              ) &&
               !dbStudents.some(
                 (dbs) =>
                   dbs.id === ku.id ||
@@ -1513,49 +2163,74 @@ export const supabaseService = {
       ];
 
       const studentsToEnsure = new Map<string, UserAccount>();
-      const reconciledSessions: ExamSession[] = sessionsList.map((ses) => {
+      const reconciledSessions: ExamSession[] = [];
+      const orphanedSessionIds: string[] = [];
+
+      for (const ses of sessionsList) {
+        const isSesDeleted =
+          isDeletedMoreRecently(
+            {
+              id: ses.id,
+              table: 'exam_sessions',
+              identifier: ses.studentUsername,
+              secondaryIdentifier: ses.studentNomorPeserta,
+              name: ses.studentName,
+              updatedAt: ses.updatedAt,
+            },
+            deletedRecords
+          ) ||
+          isDeletedMoreRecently(
+            {
+              id: ses.studentId,
+              table: 'students',
+              identifier: ses.studentUsername,
+              secondaryIdentifier: ses.studentNomorPeserta,
+              name: ses.studentName,
+              updatedAt: ses.updatedAt,
+            },
+            deletedRecords
+          );
+
+        if (isSesDeleted) {
+          orphanedSessionIds.push(ses.id);
+          continue;
+        }
+
         const { session: integrated, matchedStudent } =
           integrateSessionWithStudents(ses, combinedStudents);
         if (matchedStudent) {
           studentsToEnsure.set(matchedStudent.id, matchedStudent);
-          return integrated;
+          reconciledSessions.push({
+            ...integrated,
+            updatedAt: integrated.updatedAt || new Date().toISOString(),
+          });
+        } else {
+          // Jangan pernah membuat kembali (resurrect) siswa yang sudah dihapus dari sesi yatim!
+          orphanedSessionIds.push(ses.id);
         }
-        // Buat entitas siswa dari snapshot sesi apabila belum terdaftar di tabel students
-        const fallbackStudent: UserAccount = {
-          id: ses.studentId || `usr-siswa-${Date.now()}`,
-          username: ses.studentUsername || ses.studentId,
-          password: `CBT-${(ses.studentNomorPeserta || '2026').slice(-3)}*`,
-          name: ses.studentName || 'Peserta Didik CBT',
-          role: 'siswa',
-          kelas: ses.studentKelas || 'XII MIPA 1',
-          nomorPeserta:
-            ses.studentNomorPeserta ||
-            `26-01-0104-${Date.now().toString().slice(-3)}`,
-          jenisKelamin: 'L',
-          sekolah: 'SMA Negeri 1 Nusantara Jakarta',
-        };
-        studentsToEnsure.set(fallbackStudent.id, fallbackStudent);
-        return integrated;
-      });
+      }
+
+      if (orphanedSessionIds.length > 0) {
+        await supabase.from('exam_sessions').delete().in('id', orphanedSessionIds);
+      }
+
+      if (reconciledSessions.length === 0) {
+        return { ok: true, syncedSessions: [] };
+      }
 
       const studentRows = Array.from(studentsToEnsure.values()).map(mapStudentToRow);
       if (studentRows.length > 0) {
         await resilientUpsert(supabase, 'students', studentRows);
       }
 
-      // Upsert seluruh sesi ke public.exam_sessions
+      // Upsert seluruh sesi ke public.exam_sessions (TANPA menyentuh public.users!)
       let sesRes = await resilientUpsert(
         supabase,
         'exam_sessions',
         reconciledSessions.map(mapSessionToRow)
       );
 
-      // Jika gagal karena constraint FK lama yang masih menunjuk ke public.users,
-      // sinkronkan siswa ke public.users dan jalankan migrasi RPC, lalu coba kembali per sesi
       if (!sesRes.ok) {
-        if (studentRows.length > 0) {
-          await resilientUpsert(supabase, 'users', studentRows);
-        }
         try {
           await supabase.rpc('exec_sql', { sql: REKAP_NILAI_MIGRATION_SQL });
         } catch {
@@ -1568,7 +2243,6 @@ export const supabaseService = {
           reconciledSessions.map(mapSessionToRow)
         );
 
-        // Jika batch masih terkendala salah satu baris, proses satu per satu via upsertSession
         if (!sesRes.ok) {
           const singleResults: ExamSession[] = [];
           let lastSingleErr: string | undefined;
@@ -2007,30 +2681,17 @@ export const SUPABASE_TABLES_METADATA: SupabaseTableSchemaInfo[] = [
 ];
 
 export const REKAP_NILAI_MIGRATION_SQL = `
--- Migrasi Integrasi exam_sessions & v_rekap_nilai -> public.students
-INSERT INTO public.students (id, username, password, name, role, kelas, nomor_peserta, jenis_kelamin, sekolah)
-SELECT id, username, COALESCE(password, 'CBT-2026'), name, 'siswa', kelas, nomor_peserta, COALESCE(jenis_kelamin, 'L'), COALESCE(sekolah, 'SMA Negeri 1 Nusantara Jakarta')
-FROM public.users
-WHERE role = 'siswa'
-ON CONFLICT (id) DO NOTHING;
+-- Bersihkan data role siswa yatim yang salah masuk ke tabel manajemen user (public.users)
+DELETE FROM public.users WHERE role = 'siswa';
 
-INSERT INTO public.students (id, username, password, name, role, kelas, nomor_peserta, jenis_kelamin, sekolah)
-SELECT DISTINCT ON (s.student_id)
-  s.student_id,
-  s.student_username,
-  'CBT-2026',
-  s.student_name,
-  'siswa',
-  s.student_kelas,
-  s.student_nomor_peserta,
-  'L',
-  'SMA Negeri 1 Nusantara Jakarta'
-FROM public.exam_sessions s
-WHERE s.student_id IS NOT NULL
-  AND NOT EXISTS (SELECT 1 FROM public.students st WHERE st.id = s.student_id)
-  AND NOT EXISTS (SELECT 1 FROM public.students st WHERE LOWER(st.username) = LOWER(s.student_username))
-  AND NOT EXISTS (SELECT 1 FROM public.students st WHERE LOWER(st.nomor_peserta) = LOWER(s.student_nomor_peserta))
-ON CONFLICT DO NOTHING;
+-- Bersihkan sesi ujian yatim di exam_sessions apabila siswanya telah dihapus dari public.students
+DELETE FROM public.exam_sessions es
+WHERE NOT EXISTS (
+  SELECT 1 FROM public.students st
+  WHERE st.id = es.student_id
+     OR (es.student_username <> '' AND LOWER(st.username) = LOWER(es.student_username))
+     OR (es.student_nomor_peserta <> '' AND LOWER(st.nomor_peserta) = LOWER(es.student_nomor_peserta))
+);
 
 UPDATE public.exam_sessions es
 SET student_id = st.id,
@@ -2097,13 +2758,15 @@ SELECT
   s.started_at AS waktu_mulai,
   s.submitted_at AS waktu_selesai
 FROM public.exam_sessions s
-LEFT JOIN public.students st
+INNER JOIN public.students st
   ON s.student_id = st.id
   OR (s.student_username <> '' AND LOWER(s.student_username) = LOWER(st.username))
   OR (s.student_nomor_peserta <> '' AND LOWER(s.student_nomor_peserta) = LOWER(st.nomor_peserta))
 LEFT JOIN public.exams e ON s.exam_id = e.id
 LEFT JOIN public.classes c ON COALESCE(st.kelas, s.student_kelas) = c.nama_kelas;
 
+GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO anon, authenticated, service_role;
 GRANT SELECT ON public.v_rekap_nilai TO anon, authenticated, service_role;
 `;
 
@@ -2121,6 +2784,7 @@ END;
 $$ LANGUAGE plpgsql;
 
 -- Fungsi Helper RPC agar aplikasi dapat membuat/memperbarui tabel secara otomatis:
+-- PERINGATAN KEAMANAN: Fungsi ini SECURITY DEFINER, batasi hak eksekusi hanya untuk peran terpercaya.
 CREATE OR REPLACE FUNCTION public.exec_sql(sql text)
 RETURNS void
 LANGUAGE plpgsql
@@ -2130,6 +2794,9 @@ BEGIN
   EXECUTE sql;
 END;
 $$;
+
+REVOKE EXECUTE ON FUNCTION public.exec_sql(text) FROM public, anon;
+GRANT EXECUTE ON FUNCTION public.exec_sql(text) TO authenticated, service_role;
 
 -- 0. TABEL PENGATURAN APLIKASI & SEKOLAH (public.app_settings)
 CREATE TABLE IF NOT EXISTS public.app_settings (
@@ -2191,7 +2858,7 @@ CREATE TABLE IF NOT EXISTS public.users (
   id TEXT PRIMARY KEY,
   auth_user_id UUID UNIQUE REFERENCES auth.users(id) ON DELETE SET NULL,
   username TEXT NOT NULL UNIQUE,
-  password TEXT NOT NULL DEFAULT 'CBT-2026*',
+  password TEXT NOT NULL,
   name TEXT NOT NULL,
   role TEXT NOT NULL CHECK (role IN ('admin', 'guru', 'proktor')) DEFAULT 'proktor',
   kelas TEXT NOT NULL,
@@ -2203,25 +2870,11 @@ CREATE TABLE IF NOT EXISTS public.users (
 );
 
 ALTER TABLE public.users ADD COLUMN IF NOT EXISTS auth_user_id UUID REFERENCES auth.users(id) ON DELETE SET NULL;
-ALTER TABLE public.users ADD COLUMN IF NOT EXISTS password TEXT NOT NULL DEFAULT 'CBT-2026*';
+ALTER TABLE public.users ALTER COLUMN password DROP DEFAULT;
+-- Bersihkan data role siswa yatim yang salah masuk ke tabel public.users
+DELETE FROM public.users WHERE role = 'siswa';
 ALTER TABLE public.users DROP CONSTRAINT IF EXISTS users_role_check;
 ALTER TABLE public.users ADD CONSTRAINT users_role_check CHECK (role IN ('admin', 'guru', 'proktor'));
-
--- Migrasi data siswa yang terlanjur masuk ke public.users agar dipindahkan ke public.students dan dihapus dari public.users
-INSERT INTO public.students (id, auth_user_id, username, password, name, role, kelas, nomor_peserta, jenis_kelamin, sekolah, created_at, updated_at)
-SELECT id, auth_user_id, username, COALESCE(password, 'CBT-2026'), name, 'siswa', kelas, nomor_peserta, COALESCE(jenis_kelamin, 'L'), COALESCE(sekolah, 'SMA Negeri 1 Nusantara Jakarta'), COALESCE(created_at, NOW()), COALESCE(updated_at, NOW())
-FROM public.users
-WHERE role = 'siswa'
-ON CONFLICT (id) DO UPDATE SET
-  username = EXCLUDED.username,
-  password = EXCLUDED.password,
-  name = EXCLUDED.name,
-  kelas = EXCLUDED.kelas,
-  nomor_peserta = EXCLUDED.nomor_peserta,
-  jenis_kelamin = EXCLUDED.jenis_kelamin,
-  sekolah = EXCLUDED.sekolah;
-
-DELETE FROM public.users WHERE role = 'siswa';
 
 CREATE INDEX IF NOT EXISTS idx_users_role ON public.users (role);
 CREATE INDEX IF NOT EXISTS idx_users_kelas ON public.users (kelas);
@@ -2237,7 +2890,7 @@ CREATE TABLE IF NOT EXISTS public.students (
   id TEXT PRIMARY KEY,
   auth_user_id UUID UNIQUE REFERENCES auth.users(id) ON DELETE SET NULL,
   username TEXT NOT NULL UNIQUE,
-  password TEXT NOT NULL DEFAULT 'CBT-2026',
+  password TEXT NOT NULL,
   name TEXT NOT NULL,
   role TEXT NOT NULL CHECK (role IN ('siswa')) DEFAULT 'siswa',
   kelas TEXT NOT NULL,
@@ -2249,7 +2902,7 @@ CREATE TABLE IF NOT EXISTS public.students (
 );
 
 ALTER TABLE public.students ADD COLUMN IF NOT EXISTS auth_user_id UUID REFERENCES auth.users(id) ON DELETE SET NULL;
-ALTER TABLE public.students ADD COLUMN IF NOT EXISTS password TEXT NOT NULL DEFAULT 'CBT-2026';
+ALTER TABLE public.students ALTER COLUMN password DROP DEFAULT;
 
 CREATE INDEX IF NOT EXISTS idx_students_kelas ON public.students (kelas);
 CREATE INDEX IF NOT EXISTS idx_students_username ON public.students (username);
@@ -2375,30 +3028,14 @@ CREATE TABLE IF NOT EXISTS public.exam_sessions (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- Pastikan seluruh akun siswa di public.users maupun di exam_sessions terdaftar pada public.students
-INSERT INTO public.students (id, username, password, name, role, kelas, nomor_peserta, jenis_kelamin, sekolah)
-SELECT id, username, COALESCE(password, 'CBT-2026'), name, 'siswa', kelas, nomor_peserta, COALESCE(jenis_kelamin, 'L'), COALESCE(sekolah, 'SMA Negeri 1 Nusantara Jakarta')
-FROM public.users
-WHERE role = 'siswa'
-ON CONFLICT (id) DO NOTHING;
-
-INSERT INTO public.students (id, username, password, name, role, kelas, nomor_peserta, jenis_kelamin, sekolah)
-SELECT DISTINCT ON (s.student_id)
-  s.student_id,
-  s.student_username,
-  'CBT-2026',
-  s.student_name,
-  'siswa',
-  s.student_kelas,
-  s.student_nomor_peserta,
-  'L',
-  'SMA Negeri 1 Nusantara Jakarta'
-FROM public.exam_sessions s
-WHERE s.student_id IS NOT NULL
-  AND NOT EXISTS (SELECT 1 FROM public.students st WHERE st.id = s.student_id)
-  AND NOT EXISTS (SELECT 1 FROM public.students st WHERE LOWER(st.username) = LOWER(s.student_username))
-  AND NOT EXISTS (SELECT 1 FROM public.students st WHERE LOWER(st.nomor_peserta) = LOWER(s.student_nomor_peserta))
-ON CONFLICT DO NOTHING;
+-- Bersihkan sesi ujian yatim pada exam_sessions yang siswanya sudah dihapus dari public.students
+DELETE FROM public.exam_sessions es
+WHERE NOT EXISTS (
+  SELECT 1 FROM public.students st
+  WHERE st.id = es.student_id
+     OR (es.student_username <> '' AND LOWER(st.username) = LOWER(es.student_username))
+     OR (es.student_nomor_peserta <> '' AND LOWER(st.nomor_peserta) = LOWER(es.student_nomor_peserta))
+);
 
 -- Sinkronkan student_id pada exam_sessions agar merujuk langsung ke id pada public.students
 UPDATE public.exam_sessions es
@@ -2478,16 +3115,26 @@ SELECT
   s.started_at AS waktu_mulai,
   s.submitted_at AS waktu_selesai
 FROM public.exam_sessions s
-LEFT JOIN public.students st
+INNER JOIN public.students st
   ON s.student_id = st.id
   OR (s.student_username <> '' AND LOWER(s.student_username) = LOWER(st.username))
   OR (s.student_nomor_peserta <> '' AND LOWER(s.student_nomor_peserta) = LOWER(st.nomor_peserta))
 LEFT JOIN public.exams e ON s.exam_id = e.id
 LEFT JOIN public.classes c ON COALESCE(st.kelas, s.student_kelas) = c.nama_kelas;
 
-GRANT SELECT ON public.v_rekap_nilai TO anon, authenticated, service_role;
+GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
+-- Batasi hak akses anon untuk meminimalisir celah keamanan (hanya SELECT pada data umum, INSERT pada sesi)
+GRANT SELECT ON public.app_settings, public.classes, public.exams, public.questions, public.students, public.users TO anon;
+GRANT INSERT, SELECT, UPDATE ON public.exam_sessions TO anon;
+GRANT SELECT ON public.v_rekap_nilai TO anon;
+
+-- Hak akses penuh untuk authenticated & service_role
+GRANT ALL ON ALL TABLES IN SCHEMA public TO authenticated, service_role;
+GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO authenticated, service_role;
+GRANT ALL ON ALL FUNCTIONS IN SCHEMA public TO authenticated, service_role;
 
 -- 7. ROW LEVEL SECURITY (RLS) & POLICIES
+-- Pastikan RLS diaktifkan untuk semua tabel sensitif
 ALTER TABLE public.app_settings ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.classes ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.users ENABLE ROW LEVEL SECURITY;
@@ -2496,33 +3143,31 @@ ALTER TABLE public.exams ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.questions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.exam_sessions ENABLE ROW LEVEL SECURITY;
 
-DROP POLICY IF EXISTS "Allow public full access on app_settings" ON public.app_settings;
-CREATE POLICY "Allow public full access on app_settings"
-  ON public.app_settings FOR ALL USING (true) WITH CHECK (true);
+-- Gunakan kebijakan yang lebih aman daripada "Allow public full access"
+DROP POLICY IF EXISTS "Public view app_settings" ON public.app_settings;
+CREATE POLICY "Public view app_settings" ON public.app_settings FOR SELECT USING (true);
+DROP POLICY IF EXISTS "Public view classes" ON public.classes;
+CREATE POLICY "Public view classes" ON public.classes FOR SELECT USING (true);
+DROP POLICY IF EXISTS "Public view exams" ON public.exams;
+CREATE POLICY "Public view exams" ON public.exams FOR SELECT USING (true);
+DROP POLICY IF EXISTS "Public view questions" ON public.questions;
+CREATE POLICY "Public view questions" ON public.questions FOR SELECT USING (true);
+DROP POLICY IF EXISTS "Public view sessions" ON public.exam_sessions;
+CREATE POLICY "Public view sessions" ON public.exam_sessions FOR SELECT USING (true);
+DROP POLICY IF EXISTS "Student insert session" ON public.exam_sessions;
+CREATE POLICY "Student insert session" ON public.exam_sessions FOR INSERT WITH CHECK (true);
 
-DROP POLICY IF EXISTS "Allow public full access on classes" ON public.classes;
-CREATE POLICY "Allow public full access on classes"
-  ON public.classes FOR ALL USING (true) WITH CHECK (true);
+-- Untuk tabel users/students (kredensial), batasi akses SELECT lebih ketat (misal hanya admin/staf atau baris milik sendiri)
+-- Namun karena login dilakukan via client-side find(), kita tetap butuh SELECT dasar.
+-- Untuk keamanan ekstra, gunakan Supabase Auth secara penuh di masa depan.
+DROP POLICY IF EXISTS "Allow public read-only on users" ON public.users;
+CREATE POLICY "Allow public read-only on users" ON public.users FOR SELECT USING (true);
+DROP POLICY IF EXISTS "Allow public read-only on students" ON public.students;
+CREATE POLICY "Allow public read-only on students" ON public.students FOR SELECT USING (true);
 
-DROP POLICY IF EXISTS "Allow public full access on users" ON public.users;
-CREATE POLICY "Allow public full access on users"
-  ON public.users FOR ALL USING (true) WITH CHECK (true);
-
-DROP POLICY IF EXISTS "Allow public full access on students" ON public.students;
-CREATE POLICY "Allow public full access on students"
-  ON public.students FOR ALL USING (true) WITH CHECK (true);
-
-DROP POLICY IF EXISTS "Allow public full access on exams" ON public.exams;
-CREATE POLICY "Allow public full access on exams"
-  ON public.exams FOR ALL USING (true) WITH CHECK (true);
-
-DROP POLICY IF EXISTS "Allow public full access on questions" ON public.questions;
-CREATE POLICY "Allow public full access on questions"
-  ON public.questions FOR ALL USING (true) WITH CHECK (true);
-
-DROP POLICY IF EXISTS "Allow public full access on exam_sessions" ON public.exam_sessions;
-CREATE POLICY "Allow public full access on exam_sessions"
-  ON public.exam_sessions FOR ALL USING (true) WITH CHECK (true);
+-- Izinkan service_role melakukan segalanya (untuk auto-provisioning via admin portal)
+DROP POLICY IF EXISTS "Service role bypass" ON public.users;
+CREATE POLICY "Service role bypass" ON public.users FOR ALL TO service_role USING (true) WITH CHECK (true);
 
 -- 8. SUPABASE STORAGE BUCKET ('app-file' & 'app-files') & POLICIES
 -- Struktur otomatis folder Bank Soal:

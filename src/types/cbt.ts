@@ -14,6 +14,8 @@ export interface ClassRoom {
   ruangUjian: string;
   kapasitas: number;
   tahunAjaran: string;
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 export interface AppSettings {
@@ -34,6 +36,8 @@ export interface AppSettings {
   enableAlertStudentEnter: boolean;
   enableAlertStudentCompleted: boolean;
   enableAlertStudentTabSwitch: boolean;
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 export interface UserAccount {
@@ -47,6 +51,8 @@ export interface UserAccount {
   nomorPeserta: string; // e.g., '26-01-0104-001' untuk Siswa, atau NIP/Kode Petugas untuk Admin/Guru/Proktor
   jenisKelamin: 'L' | 'P';
   sekolah: string;
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 export interface QuestionOption {
@@ -69,6 +75,8 @@ export interface Question {
   essayAnswerKey?: string; // Kunci jawaban / kata kunci penilaian untuk soal Esai
   points: number;
   explanation: string; // Explanation (supports Rich Text HTML)
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 export type ExamStatus = 'active' | 'draft' | 'closed';
@@ -92,6 +100,7 @@ export interface ExamPackage {
   sourceExamId?: string; // Referensi ID paket ujian sebelumnya atau '__TOPIC__' untuk penggunaan Bank Soal bersama lintas paket/jadwal
   bankSoalName?: string; // Nama Kelompok Bank Soal / Topik yang digunakan oleh paket & jadwal ujian ini
   createdAt: string;
+  updatedAt?: string;
 }
 
 export type SessionStatus = 'in_progress' | 'completed' | 'timed_out';
@@ -150,5 +159,16 @@ export interface ExamSession {
   wrongCount: number;
   unansweredCount: number;
   totalQuestions: number;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface DeletedRecordEntry {
+  id: string;
+  table: 'classes' | 'users' | 'students' | 'exams' | 'questions' | 'exam_sessions';
+  identifier?: string;
+  secondaryIdentifier?: string;
+  name?: string;
+  deletedAt: string;
 }
 
