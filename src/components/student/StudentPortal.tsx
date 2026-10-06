@@ -12,15 +12,17 @@ import {
   ChevronRight,
   X,
   AlertCircle,
+  AlertTriangle,
   Eye,
   RotateCcw,
   Calendar,
   UploadCloud,
   ChevronDown,
+  Lock,
 } from 'lucide-react';
 import { useCBT } from '../../context/CBTContext';
 import { ExamPackage } from '../../types/cbt';
-import { canStudentAccessExam, extractTingkatFromText } from '../../utils/examAccess';
+import { canStudentAccessExam, extractTingkatFromText, getExamStatusInfo } from '../../utils/examAccess';
 import { ExamWorkspace } from './ExamWorkspace';
 import { RichTextContent } from '../common/RichTextEditor';
 
@@ -36,6 +38,7 @@ export const StudentPortal: React.FC = () => {
     verifyTokenAndStartSession,
     submitExamSession,
     syncDeviceSessionsToServer,
+    showToast,
   } = useCBT();
 
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
@@ -108,6 +111,11 @@ export const StudentPortal: React.FC = () => {
       : 0;
 
   const handleOpenTokenModal = (exam: ExamPackage) => {
+    const statusInfo = getExamStatusInfo(exam);
+    if (statusInfo.isClosed) {
+      showToast('Ujian Ditutup', statusInfo.statusReason, 'error');
+      return;
+    }
     setSelectedExamForToken(exam);
     setTokenInput('');
     setTokenError(null);
@@ -372,19 +380,37 @@ export const StudentPortal: React.FC = () => {
                   mySession?.status === 'completed' || mySession?.status === 'timed_out';
                 const isInProgress = mySession?.status === 'in_progress';
                 const isPassed = isCompleted && (mySession?.score ?? 0) >= exam.passingScore;
+                const statusInfo = getExamStatusInfo(exam);
+                const isClosed = statusInfo.isClosed;
 
                 return (
                   <div
                     key={exam.id}
-                    className="bg-white rounded-xl border border-slate-200 p-6 shadow-2xs flex flex-col justify-between gap-5 hover:border-slate-300 transition-all"
+                    className={`rounded-xl border p-6 flex flex-col justify-between gap-5 transition-all ${
+                      isClosed && !isCompleted
+                        ? 'bg-slate-100/90 border-slate-300 shadow-none hover:border-slate-400'
+                        : 'bg-white border-slate-200 shadow-2xs hover:border-blue-300 hover:shadow-xs'
+                    }`}
                   >
                     <div className="space-y-3">
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-mono text-xs font-bold uppercase px-2.5 py-1 rounded bg-blue-50 text-blue-700 border border-blue-200">
+                          <span
+                            className={`font-mono text-xs font-bold uppercase px-2.5 py-1 rounded border ${
+                              isClosed && !isCompleted
+                                ? 'bg-slate-200 text-slate-600 border-slate-300'
+                                : 'bg-blue-50 text-blue-700 border-blue-200'
+                            }`}
+                          >
                             {exam.code}
                           </span>
-                          <span className="text-xs font-semibold text-slate-600 bg-slate-100 px-2.5 py-1 rounded">
+                          <span
+                            className={`text-xs font-semibold px-2.5 py-1 rounded ${
+                              isClosed && !isCompleted
+                                ? 'bg-slate-200/80 text-slate-600'
+                                : 'bg-slate-100 text-slate-600'
+                            }`}
+                          >
                             {exam.subject}
                           </span>
                           <span className="text-xs font-medium text-slate-500">
@@ -392,176 +418,249 @@ export const StudentPortal: React.FC = () => {
                           </span>
                         </div>
 
-                      {isCompleted ? (
-                        <span
-                          className={`inline-flex items-center gap-1 text-xs font-bold px-2.5 py-1 rounded border ${
-                            isPassed
-                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                              : 'bg-amber-50 text-amber-800 border-amber-200'
-                          }`}
-                        >
-                          <CheckCircle2 className="w-3.5 h-3.5" />
-                          <span>Selesai • Nilai: {mySession?.score}</span>
-                        </span>
-                      ) : isInProgress ? (
-                        <span className="inline-flex items-center gap-1 text-xs font-bold px-2.5 py-1 rounded bg-amber-50 text-amber-800 border border-amber-300">
-                          <Clock className="w-3.5 h-3.5" />
-                          <span>Sedang Dikerjakan</span>
-                        </span>
-                      ) : exam.status === 'active' ? (
-                        <span className="inline-flex items-center gap-1 text-xs font-semibold px-2.5 py-1 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
-                          <span>Sesi Dibuka</span>
-                        </span>
-                      ) : (
-                        <span className="inline-flex items-center gap-1 text-xs font-semibold px-2.5 py-1 rounded bg-slate-100 text-slate-500">
-                          <span>Ditutup</span>
-                        </span>
-                      )}
-                    </div>
-
-                    <h3 className="text-base font-bold text-slate-900 leading-snug">
-                      {exam.title}
-                    </h3>
-
-                    {/* Jadwal Ujian Info Banner */}
-                    <div className="p-2.5 rounded-lg bg-blue-50/70 border border-blue-200/80 flex flex-wrap items-center justify-between gap-2 text-xs">
-                      <div className="flex items-center gap-1.5 text-slate-700">
-                        <Calendar className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-                        <span>
-                          {exam.examDate
-                            ? new Date(`${exam.examDate}T00:00:00`).toLocaleDateString(
-                                'id-ID',
-                                {
-                                  weekday: 'short',
-                                  day: '2-digit',
-                                  month: 'short',
-                                  year: 'numeric',
-                                }
-                              )
-                            : 'Jadwal Fleksibel'}
-                        </span>
+                        {isCompleted ? (
+                          <span
+                            className={`inline-flex items-center gap-1 text-xs font-bold px-2.5 py-1 rounded border ${
+                              isPassed
+                                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                : 'bg-amber-50 text-amber-800 border-amber-200'
+                            }`}
+                          >
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            <span>Selesai • Nilai: {mySession?.score}</span>
+                          </span>
+                        ) : isInProgress ? (
+                          <span className="inline-flex items-center gap-1 text-xs font-bold px-2.5 py-1 rounded bg-amber-50 text-amber-800 border border-amber-300">
+                            <Clock className="w-3.5 h-3.5" />
+                            <span>Sedang Dikerjakan</span>
+                          </span>
+                        ) : isClosed ? (
+                          <span
+                            className={`inline-flex items-center gap-1.5 text-xs font-bold px-2.5 py-1 rounded border ${
+                              statusInfo.statusBadgeType === 'expired'
+                                ? 'bg-slate-200 text-slate-700 border-slate-300'
+                                : statusInfo.statusBadgeType === 'draft'
+                                ? 'bg-amber-100 text-amber-800 border-amber-300'
+                                : 'bg-slate-200 text-slate-700 border-slate-300'
+                            }`}
+                          >
+                            <Lock className="w-3.5 h-3.5 text-slate-500" />
+                            <span>{statusInfo.statusLabel}</span>
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1.5 text-xs font-semibold px-2.5 py-1 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
+                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                            <span>Sesi Dibuka</span>
+                          </span>
+                        )}
                       </div>
-                      <div className="flex items-center gap-1 font-mono font-bold text-blue-800">
-                        <Clock className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-                        <span>
-                          {exam.startTime && exam.endTime
-                            ? `${exam.startTime} – ${exam.endTime} WIB`
-                            : `${exam.durationMinutes} Menit`}
-                        </span>
-                      </div>
-                    </div>
 
-                    {/* Status Pembahasan Soal Badge */}
-                    <div className="flex items-center justify-between gap-2 text-xs px-2.5 py-1.5 rounded-lg bg-slate-50 border border-slate-200/80">
-                      <span className="text-slate-500 font-medium">Kunci & Pembahasan:</span>
-                      {exam.showExplanationAfterSubmit ? (
-                        <span className="font-bold text-emerald-700 inline-flex items-center gap-1">
-                          <CheckCircle2 className="w-3.5 h-3.5" />
-                          <span>Tersedia Pasca Ujian</span>
-                        </span>
-                      ) : (
-                        <span className="font-bold text-slate-500 inline-flex items-center gap-1">
-                          <span className="w-1.5 h-1.5 rounded-full bg-slate-400" />
-                          <span>Dinonaktifkan Proktor</span>
-                        </span>
-                      )}
-                    </div>
-
-                    <div className="grid grid-cols-3 gap-2 pt-1 text-xs text-slate-600">
-                      <div className="p-2.5 rounded-lg bg-slate-50 border border-slate-200/70">
-                        <div className="text-[10px] font-semibold uppercase text-slate-400">
-                          Durasi Waktu
-                        </div>
-                        <div className="font-mono font-bold text-slate-800 mt-0.5 tabular-nums">
-                          {exam.durationMinutes} Menit
-                        </div>
-                      </div>
-                      <div className="p-2.5 rounded-lg bg-slate-50 border border-slate-200/70">
-                        <div className="text-[10px] font-semibold uppercase text-slate-400">
-                          Jumlah Soal
-                        </div>
-                        <div className="font-mono font-bold text-slate-800 mt-0.5 tabular-nums">
-                          {examQuestions.length} Butir
-                        </div>
-                      </div>
-                      <div className="p-2.5 rounded-lg bg-slate-50 border border-slate-200/70">
-                        <div className="text-[10px] font-semibold uppercase text-slate-400">
-                          Ambang KKM
-                        </div>
-                        <div className="font-mono font-bold text-slate-800 mt-0.5 tabular-nums">
-                          {exam.passingScore} Poin
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Card Footer Action */}
-                  <div className="pt-4 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2.5">
-                    <div className="flex items-center gap-2 text-xs">
-                      <KeyRound className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                      <span className="text-slate-500">Validasi Token Proktor</span>
-                    </div>
-
-                    {isCompleted ? (
-                      <button
-                        type="button"
-                        onClick={() => setReviewSessionId(mySession.id)}
-                        className={`w-full sm:w-auto px-4 py-2.5 rounded-lg text-white text-xs font-bold flex items-center justify-center gap-2 transition-colors cursor-pointer ${
-                          exam.showExplanationAfterSubmit
-                            ? 'bg-slate-900 hover:bg-slate-800'
-                            : 'bg-indigo-900 hover:bg-indigo-800'
+                      <h3
+                        className={`text-base font-bold leading-snug ${
+                          isClosed && !isCompleted ? 'text-slate-700' : 'text-slate-900'
                         }`}
                       >
-                        <Eye className="w-4 h-4 shrink-0" />
-                        <span>
-                          {exam.showExplanationAfterSubmit
-                            ? 'Lihat Nilai & Pembahasan'
-                            : 'Lihat Nilai Akhir'}
-                        </span>
-                      </button>
-                    ) : isInProgress ? (
-                      <div className="w-full sm:w-auto flex flex-wrap items-center gap-2">
-                        {Object.keys(mySession.answers || {}).length > 0 && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const done = submitExamSession(mySession.id, false);
-                              if (done) {
-                                void syncDeviceSessionsToServer(done.id);
-                                setReviewSessionId(done.id);
-                              }
-                            }}
-                            className="flex-1 sm:flex-none px-3.5 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
-                            title="Kumpulkan jawaban yang sudah tersimpan di perangkat ini dan kirim nilai langsung ke server"
-                          >
-                            <UploadCloud className="w-3.5 h-3.5 shrink-0" />
-                            <span>
-                              Kumpulkan & Kirim Nilai (
-                              {Object.keys(mySession.answers || {}).length} Terjawab)
-                            </span>
-                          </button>
+                        {exam.title}
+                      </h3>
+
+                      {/* Notifikasi Khusus saat Ujian Ditutup / Waktu Selesai */}
+                      {isClosed && !isCompleted && (
+                        <div className="p-2.5 rounded-lg bg-slate-200/80 border border-slate-300 flex items-center gap-2 text-xs text-slate-700 font-medium">
+                          <Lock className="w-4 h-4 text-slate-500 shrink-0" />
+                          <span>{statusInfo.statusReason}</span>
+                        </div>
+                      )}
+
+                      {/* Jadwal Ujian Info Banner */}
+                      <div
+                        className={`p-2.5 rounded-lg border flex flex-wrap items-center justify-between gap-2 text-xs ${
+                          isClosed && !isCompleted
+                            ? 'bg-slate-200/70 border-slate-300 text-slate-700'
+                            : 'bg-blue-50/70 border-blue-200/80 text-slate-700'
+                        }`}
+                      >
+                        <div className="flex items-center gap-1.5">
+                          <Calendar
+                            className={`w-3.5 h-3.5 shrink-0 ${
+                              isClosed && !isCompleted ? 'text-slate-500' : 'text-blue-600'
+                            }`}
+                          />
+                          <span>
+                            {exam.examDate
+                              ? new Date(`${exam.examDate}T00:00:00`).toLocaleDateString(
+                                  'id-ID',
+                                  {
+                                    weekday: 'short',
+                                    day: '2-digit',
+                                    month: 'short',
+                                    year: 'numeric',
+                                  }
+                                )
+                              : 'Jadwal Fleksibel'}
+                          </span>
+                        </div>
+                        <div
+                          className={`flex items-center gap-1 font-mono font-bold ${
+                            isClosed && !isCompleted ? 'text-slate-800' : 'text-blue-800'
+                          }`}
+                        >
+                          <Clock
+                            className={`w-3.5 h-3.5 shrink-0 ${
+                              isClosed && !isCompleted ? 'text-slate-500' : 'text-blue-600'
+                            }`}
+                          />
+                          <span>
+                            {exam.startTime && exam.endTime
+                              ? `${exam.startTime} – ${exam.endTime} WIB`
+                              : `${exam.durationMinutes} Menit`}
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* Status Pembahasan Soal Badge */}
+                      <div
+                        className={`flex items-center justify-between gap-2 text-xs px-2.5 py-1.5 rounded-lg border ${
+                          isClosed && !isCompleted
+                            ? 'bg-slate-200/60 border-slate-300'
+                            : 'bg-slate-50 border-slate-200/80'
+                        }`}
+                      >
+                        <span className="text-slate-500 font-medium">Kunci & Pembahasan:</span>
+                        {exam.showExplanationAfterSubmit ? (
+                          <span className="font-bold text-emerald-700 inline-flex items-center gap-1">
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            <span>Tersedia Pasca Ujian</span>
+                          </span>
+                        ) : (
+                          <span className="font-bold text-slate-500 inline-flex items-center gap-1">
+                            <span className="w-1.5 h-1.5 rounded-full bg-slate-400" />
+                            <span>Dinonaktifkan Proktor</span>
+                          </span>
                         )}
+                      </div>
+
+                      <div className="grid grid-cols-3 gap-2 pt-1 text-xs text-slate-600">
+                        <div
+                          className={`p-2.5 rounded-lg border ${
+                            isClosed && !isCompleted
+                              ? 'bg-slate-200/60 border-slate-300'
+                              : 'bg-slate-50 border-slate-200/70'
+                          }`}
+                        >
+                          <div className="text-[10px] font-semibold uppercase text-slate-400">
+                            Durasi Waktu
+                          </div>
+                          <div className="font-mono font-bold text-slate-800 mt-0.5 tabular-nums">
+                            {exam.durationMinutes} Menit
+                          </div>
+                        </div>
+                        <div
+                          className={`p-2.5 rounded-lg border ${
+                            isClosed && !isCompleted
+                              ? 'bg-slate-200/60 border-slate-300'
+                              : 'bg-slate-50 border-slate-200/70'
+                          }`}
+                        >
+                          <div className="text-[10px] font-semibold uppercase text-slate-400">
+                            Jumlah Soal
+                          </div>
+                          <div className="font-mono font-bold text-slate-800 mt-0.5 tabular-nums">
+                            {examQuestions.length} Butir
+                          </div>
+                        </div>
+                        <div
+                          className={`p-2.5 rounded-lg border ${
+                            isClosed && !isCompleted
+                              ? 'bg-slate-200/60 border-slate-300'
+                              : 'bg-slate-50 border-slate-200/70'
+                          }`}
+                        >
+                          <div className="text-[10px] font-semibold uppercase text-slate-400">
+                            Ambang KKM
+                          </div>
+                          <div className="font-mono font-bold text-slate-800 mt-0.5 tabular-nums">
+                            {exam.passingScore} Poin
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Card Footer Action */}
+                    <div className="pt-4 border-t border-slate-200/80 flex flex-wrap items-center justify-between gap-2.5">
+                      <div className="flex items-center gap-2 text-xs">
+                        <KeyRound className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                        <span className="text-slate-500">Validasi Token Proktor</span>
+                      </div>
+
+                      {isCompleted ? (
                         <button
                           type="button"
-                          onClick={() => setActiveSessionId(mySession.id)}
-                          className="flex-1 sm:flex-none px-4 py-2.5 rounded-lg bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                          onClick={() => setReviewSessionId(mySession.id)}
+                          className={`w-full sm:w-auto px-4 py-2.5 rounded-lg text-white text-xs font-bold flex items-center justify-center gap-2 transition-colors cursor-pointer ${
+                            exam.showExplanationAfterSubmit
+                              ? 'bg-slate-900 hover:bg-slate-800'
+                              : 'bg-indigo-900 hover:bg-indigo-800'
+                          }`}
                         >
-                          <RotateCcw className="w-4 h-4 shrink-0" />
-                          <span>Lanjutkan Ujian</span>
+                          <Eye className="w-4 h-4 shrink-0" />
+                          <span>
+                            {exam.showExplanationAfterSubmit
+                              ? 'Lihat Nilai & Pembahasan'
+                              : 'Lihat Nilai Akhir'}
+                          </span>
                         </button>
-                      </div>
-                    ) : (
-                      <button
-                        type="button"
-                        disabled={exam.status !== 'active'}
-                        onClick={() => handleOpenTokenModal(exam)}
-                        className="w-full sm:w-auto px-4 py-2.5 rounded-lg bg-[#1D4ED8] hover:bg-blue-800 disabled:opacity-40 text-white text-xs font-bold flex items-center justify-center gap-2 shadow-2xs transition-colors cursor-pointer"
-                      >
-                        <Play className="w-3.5 h-3.5 fill-current shrink-0" />
-                        <span>Kerjakan Ujian</span>
-                      </button>
-                    )}
-                  </div>
+                      ) : isInProgress ? (
+                        <div className="w-full sm:w-auto flex flex-wrap items-center gap-2">
+                          {Object.keys(mySession.answers || {}).length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const done = submitExamSession(mySession.id, false);
+                                if (done) {
+                                  void syncDeviceSessionsToServer(done.id);
+                                  setReviewSessionId(done.id);
+                                }
+                              }}
+                              className="flex-1 sm:flex-none px-3.5 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                              title="Kumpulkan jawaban yang sudah tersimpan di perangkat ini dan kirim nilai langsung ke server"
+                            >
+                              <UploadCloud className="w-3.5 h-3.5 shrink-0" />
+                              <span>
+                                Kumpulkan & Kirim Nilai (
+                                {Object.keys(mySession.answers || {}).length} Terjawab)
+                              </span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setActiveSessionId(mySession.id)}
+                            className="flex-1 sm:flex-none px-4 py-2.5 rounded-lg bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                          >
+                            <RotateCcw className="w-4 h-4 shrink-0" />
+                            <span>Lanjutkan Ujian</span>
+                          </button>
+                        </div>
+                      ) : isClosed ? (
+                        <button
+                          type="button"
+                          disabled
+                          className="w-full sm:w-auto px-4 py-2.5 rounded-lg bg-slate-300 text-slate-500 border border-slate-400/40 text-xs font-bold flex items-center justify-center gap-2 cursor-not-allowed select-none shadow-none"
+                          title={statusInfo.statusReason}
+                        >
+                          <Lock className="w-3.5 h-3.5 shrink-0" />
+                          <span>Paket Ujian Ditutup</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => handleOpenTokenModal(exam)}
+                          className="w-full sm:w-auto px-4 py-2.5 rounded-lg bg-[#1D4ED8] hover:bg-blue-800 text-white text-xs font-bold flex items-center justify-center gap-2 shadow-2xs transition-colors cursor-pointer"
+                        >
+                          <Play className="w-3.5 h-3.5 fill-current shrink-0" />
+                          <span>Kerjakan Ujian</span>
+                        </button>
+                      )}
+                    </div>
                   </div>
                 );
               })}

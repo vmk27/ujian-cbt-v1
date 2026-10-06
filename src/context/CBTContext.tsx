@@ -44,7 +44,7 @@ import {
   SupabaseRealtimeStatus,
   UserAccount,
 } from '../types/cbt';
-import { canStudentAccessExam, extractTingkatFromText } from '../utils/examAccess';
+import { canStudentAccessExam, extractTingkatFromText, getExamStatusInfo } from '../utils/examAccess';
 
 const STORAGE_KEYS = {
   APP_SETTINGS: 'nusantara_cbt_app_settings_v1',
@@ -2732,8 +2732,12 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (!exam) {
       return { ok: false, message: 'Paket ujian tidak ditemukan.' };
     }
-    if (exam.status !== 'active') {
-      return { ok: false, message: 'Sesi ujian ini sedang tidak aktif atau telah ditutup.' };
+    const statusInfo = getExamStatusInfo(exam);
+    if (statusInfo.isClosed) {
+      return {
+        ok: false,
+        message: statusInfo.statusReason || 'Sesi ujian ini sedang tidak aktif atau telah ditutup.',
+      };
     }
 
     // Validasi akses angkatan & kelas: pastikan soal ujian angkatan Kelas X/XI/XII hanya dapat diakses oleh siswa dari angkatan/kelas tersebut

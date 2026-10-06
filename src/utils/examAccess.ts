@@ -200,3 +200,60 @@ export function isExamScheduleExpired(
     return false;
   }
 }
+
+export interface ExamStatusDetails {
+  isClosed: boolean;
+  statusLabel: string;
+  statusBadgeType: 'active' | 'closed' | 'expired' | 'draft';
+  statusReason: string;
+}
+
+/**
+ * Menghitung status operasional paket ujian (Aktif / Ditutup / Waktu Habis / Draf)
+ */
+export function getExamStatusInfo(
+  exam: ExamPackage | null | undefined
+): ExamStatusDetails {
+  if (!exam) {
+    return {
+      isClosed: true,
+      statusLabel: 'Ditutup',
+      statusBadgeType: 'closed',
+      statusReason: 'Paket ujian tidak ditemukan.',
+    };
+  }
+
+  if (exam.status === 'closed') {
+    return {
+      isClosed: true,
+      statusLabel: 'Paket Ujian Sudah Ditutup',
+      statusBadgeType: 'closed',
+      statusReason: 'Paket ujian ini telah ditutup oleh Proktor/Admin.',
+    };
+  }
+
+  if (exam.status === 'draft') {
+    return {
+      isClosed: true,
+      statusLabel: 'Draf (Belum Dibuka)',
+      statusBadgeType: 'draft',
+      statusReason: 'Paket ujian ini masih berstatus Draf dan belum dibuka.',
+    };
+  }
+
+  if (isExamScheduleExpired(exam)) {
+    return {
+      isClosed: true,
+      statusLabel: 'Waktu Ujian Selesai (Ditutup)',
+      statusBadgeType: 'expired',
+      statusReason: 'Jadwal dan alokasi waktu pelaksanaan ujian untuk paket ini telah berakhir.',
+    };
+  }
+
+  return {
+    isClosed: false,
+    statusLabel: 'Sesi Dibuka',
+    statusBadgeType: 'active',
+    statusReason: 'Sesi ujian aktif dan siap dikerjakan oleh siswa.',
+  };
+}

@@ -35,6 +35,9 @@ import {
   Bell,
   AlertTriangle,
   ChevronDown,
+  Lock,
+  Unlock,
+  Play,
 } from 'lucide-react';
 import {
   resolveRootBankExamId,
@@ -47,6 +50,8 @@ import {
 import {
   canStudentAccessExam,
   extractTingkatFromText,
+  getExamStatusInfo,
+  isExamScheduleExpired,
   TingkatAngkatan,
 } from '../../utils/examAccess';
 import { ClassManagementTab } from './ClassManagementTab';
@@ -349,6 +354,50 @@ export const AdminPortal: React.FC = () => {
       bankLinkBehavior: 'link',
     });
     setExamModalOpen(true);
+  };
+
+  const handleToggleExamStatus = (ex: ExamPackage) => {
+    const statusInfo = getExamStatusInfo(ex);
+    if (!statusInfo.isClosed) {
+      // Sedang buka / aktif -> Tutup ujian
+      updateExam(ex.id, { status: 'closed' });
+      showToast(
+        'Sesi Ujian Ditutup',
+        `Paket ujian [${ex.code}] ${ex.title} telah ditutup. Di sisi siswa, paket soal kini berwarna abu-abu dengan badge "Paket Ujian Sudah Ditutup".`,
+        'info'
+      );
+    } else {
+      // Sedang ditutup / draf / waktu habis -> Buka kembali ujian
+      const todayIso = new Date().toISOString().slice(0, 10);
+      const now = new Date();
+      const nowH = String(now.getHours()).padStart(2, '0');
+      const nowM = String(now.getMinutes()).padStart(2, '0');
+
+      const endMinutesTotal =
+        now.getHours() * 60 + now.getMinutes() + Math.max(30, ex.durationMinutes || 60);
+      const endHour = Math.min(23, Math.floor(endMinutesTotal / 60));
+      const endMin = endMinutesTotal % 60;
+      const endH = String(endHour).padStart(2, '0');
+      const endM = String(endMin).padStart(2, '0');
+
+      const updates: Partial<ExamPackage> = {
+        status: 'active',
+      };
+
+      // Jika jadwal tanggal sudah lewat dari hari ini atau waktu selesai sudah lewat, perbarui tanggal dan jam agar langsung aktif bisa dikerjakan siswa
+      if (isExamScheduleExpired(ex) || !ex.examDate || ex.examDate < todayIso) {
+        updates.examDate = todayIso;
+        updates.startTime = `${nowH}:${nowM}`;
+        updates.endTime = `${endH}:${endM}`;
+      }
+
+      updateExam(ex.id, updates);
+      showToast(
+        'Sesi Ujian Dibuka!',
+        `Paket ujian [${ex.code}] ${ex.title} berhasil diaktifkan kembali. Siswa kini dapat langsung mengerjakan soal menggunakan token [${ex.token}].`,
+        'success'
+      );
+    }
   };
 
   const handleSaveExam = (e: React.FormEvent) => {
@@ -1415,6 +1464,7 @@ export const AdminPortal: React.FC = () => {
                                 canStudentAccessExam(stu, ex, classes)
                               ).length;
                               const bankInfo = getExamBankSoalInfo(ex);
+                              const statusInfo = getExamStatusInfo(ex);
 
                               return (
                                 <tr key={ex.id} className="hover:bg-slate-50/80 transition-colors align-top">
@@ -1422,22 +1472,37 @@ export const AdminPortal: React.FC = () => {
                                     <div className="font-mono font-bold text-blue-700 text-xs">
                                       {ex.code}
                                     </div>
-                                    <div className="mt-1 flex items-center gap-1.5">
-                                      <span
-                                        className={`inline-block text-[10px] font-bold uppercase px-2 py-0.5 rounded ${
-                                          ex.status === 'active'
-                                            ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                                            : ex.status === 'draft'
-                                            ? 'bg-amber-50 text-amber-700 border border-amber-200'
-                                            : 'bg-slate-100 text-slate-600'
+                                    <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                                      <button
+                                        type="button"
+                                        onClick={() => handleToggleExamStatus(ex)}
+                                        className={`inline-flex items-center gap-1 text-[10px] font-bold uppercase px-2 py-0.5 rounded cursor-pointer transition-colors border ${
+                                          !statusInfo.isClosed
+                                            ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
+                                            : statusInfo.statusBadgeType === 'expired'
+                                            ? 'bg-slate-100 text-slate-700 border-slate-300 hover:bg-slate-200'
+                                            : statusInfo.statusBadgeType === 'draft'
+                                            ? 'bg-amber-50 text-amber-700 border-amber-200 hover:bg-amber-100'
+                                            : 'bg-slate-100 text-slate-600 border-slate-300 hover:bg-slate-200'
                                         }`}
+                                        title={
+                                          !statusInfo.isClosed
+                                            ? 'Sesi Ujian Aktif. Klik untuk menutup ujian.'
+                                            : `${statusInfo.statusReason} Klik untuk membuka ujian.`
+                                        }
                                       >
-                                        {ex.status === 'active'
-                                          ? 'Aktif'
-                                          : ex.status === 'draft'
-                                          ? 'Draft'
-                                          : 'Ditutup'}
-                                      </span>
+                                        {!statusInfo.isClosed ? (
+                                          <>
+                                            <CheckCircle2 className="w-2.5 h-2.5 text-emerald-600" />
+                                            <span>Aktif (Buka)</span>
+                                          </>
+                                        ) : (
+                                          <>
+                                            <Lock className="w-2.5 h-2.5 text-slate-500" />
+                                            <span>{statusInfo.statusLabel}</span>
+                                          </>
+                                        )}
+                                      </button>
                                       {examTingkat && (
                                         <span className="text-[10px] font-semibold text-indigo-700 bg-indigo-50 px-1.5 py-0.5 rounded border border-indigo-200">
                                           Kls {examTingkat}
@@ -1569,6 +1634,29 @@ export const AdminPortal: React.FC = () => {
 
                                   <td className="py-3.5 px-4 text-right whitespace-nowrap">
                                     <div className="inline-flex items-center justify-end gap-1.5">
+                                      {/* Tombol Cepat Buka / Tutup Sesi Ujian */}
+                                      {statusInfo.isClosed ? (
+                                        <button
+                                          type="button"
+                                          onClick={() => handleToggleExamStatus(ex)}
+                                          className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold flex items-center gap-1 cursor-pointer transition-colors shadow-2xs"
+                                          title="Buka / Buka kembali sesi ujian ini agar peserta didik dapat mengerjakan"
+                                        >
+                                          <Unlock className="w-3.5 h-3.5" />
+                                          <span>Buka Sesi</span>
+                                        </button>
+                                      ) : (
+                                        <button
+                                          type="button"
+                                          onClick={() => handleToggleExamStatus(ex)}
+                                          className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-bold flex items-center gap-1 cursor-pointer transition-colors"
+                                          title="Tutup sesi ujian ini (paket di siswa akan menjadi abu-abu & terkunci)"
+                                        >
+                                          <Lock className="w-3.5 h-3.5 text-slate-500" />
+                                          <span>Tutup Sesi</span>
+                                        </button>
+                                      )}
+
                                       <button
                                         type="button"
                                         onClick={() => {
@@ -1621,11 +1709,16 @@ export const AdminPortal: React.FC = () => {
                         canStudentAccessExam(stu, ex, classes)
                       ).length;
                       const bankInfo = getExamBankSoalInfo(ex);
+                      const statusInfo = getExamStatusInfo(ex);
 
                       return (
                         <div
                           key={ex.id}
-                          className="bg-white rounded-xl border border-slate-200 p-5 shadow-2xs flex flex-col justify-between gap-4"
+                          className={`rounded-xl border p-5 shadow-2xs flex flex-col justify-between gap-4 transition-all ${
+                            statusInfo.isClosed
+                              ? 'bg-slate-50/80 border-slate-300'
+                              : 'bg-white border-slate-200'
+                          }`}
                         >
                           <div className="space-y-3">
                             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1643,21 +1736,36 @@ export const AdminPortal: React.FC = () => {
                                     1/2 Waktu (ON)
                                   </span>
                                 )}
-                                <span
-                                  className={`text-xs font-bold uppercase px-2.5 py-0.5 rounded ${
-                                    ex.status === 'active'
-                                      ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                                      : ex.status === 'draft'
-                                      ? 'bg-amber-50 text-amber-700 border border-amber-200'
-                                      : 'bg-slate-100 text-slate-600'
+                                <button
+                                  type="button"
+                                  onClick={() => handleToggleExamStatus(ex)}
+                                  className={`inline-flex items-center gap-1 text-xs font-bold uppercase px-2.5 py-0.5 rounded cursor-pointer transition-colors border ${
+                                    !statusInfo.isClosed
+                                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
+                                      : statusInfo.statusBadgeType === 'expired'
+                                      ? 'bg-slate-200 text-slate-700 border-slate-300 hover:bg-slate-300'
+                                      : statusInfo.statusBadgeType === 'draft'
+                                      ? 'bg-amber-50 text-amber-700 border-amber-200 hover:bg-amber-100'
+                                      : 'bg-slate-200 text-slate-600 border-slate-300 hover:bg-slate-300'
                                   }`}
+                                  title={
+                                    !statusInfo.isClosed
+                                      ? 'Sesi Ujian Aktif. Klik untuk menutup ujian.'
+                                      : `${statusInfo.statusReason} Klik untuk membuka ujian.`
+                                  }
                                 >
-                                  {ex.status === 'active'
-                                    ? 'Aktif'
-                                    : ex.status === 'draft'
-                                    ? 'Draft'
-                                    : 'Ditutup'}
-                                </span>
+                                  {!statusInfo.isClosed ? (
+                                    <>
+                                      <CheckCircle2 className="w-3 h-3 text-emerald-600" />
+                                      <span>Aktif (Buka)</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Lock className="w-3 h-3 text-slate-500" />
+                                      <span>{statusInfo.statusLabel}</span>
+                                    </>
+                                  )}
+                                </button>
                               </div>
 
                               <div className="flex items-center gap-2 shrink-0">
@@ -1693,6 +1801,24 @@ export const AdminPortal: React.FC = () => {
                                 </span>
                               </p>
                             </div>
+
+                            {/* Banner Status Tutup / Expired */}
+                            {statusInfo.isClosed && (
+                              <div className="p-2.5 rounded-lg bg-slate-100 border border-slate-300 flex items-center justify-between gap-2 text-xs text-slate-700">
+                                <div className="flex items-center gap-2">
+                                  <Lock className="w-4 h-4 text-slate-500 shrink-0" />
+                                  <span className="font-medium">{statusInfo.statusReason}</span>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => handleToggleExamStatus(ex)}
+                                  className="px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px] flex items-center gap-1 cursor-pointer shrink-0 transition-colors"
+                                >
+                                  <Unlock className="w-3 h-3" />
+                                  <span>Buka Sekarang</span>
+                                </button>
+                              </div>
+                            )}
 
                             {/* Informasi Sumber Bank Soal (Lintas Paket & Jadwal Ujian) */}
                             <div className="p-3 rounded-lg bg-indigo-50/60 border border-indigo-200/80 flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -1816,6 +1942,27 @@ export const AdminPortal: React.FC = () => {
 
                           <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
                             <div className="flex flex-wrap items-center gap-2">
+                              {/* Tombol Buka / Tutup Ujian */}
+                              {statusInfo.isClosed ? (
+                                <button
+                                  type="button"
+                                  onClick={() => handleToggleExamStatus(ex)}
+                                  className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-2xs transition-colors shrink-0"
+                                >
+                                  <Unlock className="w-3.5 h-3.5 shrink-0" />
+                                  <span>Buka Sesi Ujian</span>
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => handleToggleExamStatus(ex)}
+                                  className="px-3 py-1.5 rounded-lg border border-slate-300 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-colors shrink-0"
+                                >
+                                  <Lock className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                                  <span>Tutup Sesi Ujian</span>
+                                </button>
+                              )}
+
                               <button
                                 type="button"
                                 onClick={() => regenerateExamToken(ex.id)}
