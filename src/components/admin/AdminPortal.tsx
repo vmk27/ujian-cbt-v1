@@ -38,6 +38,7 @@ import {
   Lock,
   Unlock,
   Play,
+  Repeat,
 } from 'lucide-react';
 import {
   resolveRootBankExamId,
@@ -144,6 +145,8 @@ export const AdminPortal: React.FC = () => {
     token: '',
     showExplanationAfterSubmit: true,
     minHalfDurationSubmitRequired: false,
+    allowMultipleAttempts: false,
+    maxAttempts: 2,
     instructionsText:
       'Berdoalah sebelum memulai pengerjaan soal.\nPeriksa kelengkapan nomor soal dan waktu ujian.\nDilarang berpindah tab selama sesi berlangsung.',
     bankSelectionMode: 'standalone' as 'standalone' | 'previous_exam' | 'topic_bank',
@@ -281,6 +284,8 @@ export const AdminPortal: React.FC = () => {
       token: '',
       showExplanationAfterSubmit: true,
       minHalfDurationSubmitRequired: false,
+      allowMultipleAttempts: false,
+      maxAttempts: 2,
       instructionsText:
         'Berdoalah sebelum memulai pengerjaan soal.\nPeriksa kelengkapan nomor soal dan waktu ujian.\nDilarang berpindah tab selama sesi berlangsung.',
       bankSelectionMode: 'standalone',
@@ -309,6 +314,9 @@ export const AdminPortal: React.FC = () => {
       token: '',
       showExplanationAfterSubmit: sourceExam.showExplanationAfterSubmit,
       minHalfDurationSubmitRequired: Boolean(sourceExam.minHalfDurationSubmitRequired),
+      allowMultipleAttempts: Boolean(sourceExam.allowMultipleAttempts),
+      maxAttempts:
+        sourceExam.maxAttempts !== undefined ? sourceExam.maxAttempts : 2,
       instructionsText: sourceExam.instructions.join('\n'),
       bankSelectionMode:
         sourceExam.sourceExamId === '__TOPIC__' ? 'topic_bank' : 'previous_exam',
@@ -341,6 +349,8 @@ export const AdminPortal: React.FC = () => {
       token: exam.token,
       showExplanationAfterSubmit: exam.showExplanationAfterSubmit,
       minHalfDurationSubmitRequired: Boolean(exam.minHalfDurationSubmitRequired),
+      allowMultipleAttempts: Boolean(exam.allowMultipleAttempts),
+      maxAttempts: exam.maxAttempts !== undefined ? exam.maxAttempts : 2,
       instructionsText: exam.instructions.join('\n'),
       bankSelectionMode: isTopicBank
         ? 'topic_bank'
@@ -447,6 +457,10 @@ export const AdminPortal: React.FC = () => {
         token: examForm.token.toUpperCase() || editingExam.token,
         showExplanationAfterSubmit: examForm.showExplanationAfterSubmit,
         minHalfDurationSubmitRequired: examForm.minHalfDurationSubmitRequired,
+        allowMultipleAttempts: examForm.allowMultipleAttempts,
+        maxAttempts: examForm.allowMultipleAttempts
+          ? Math.max(0, Math.floor(Number(examForm.maxAttempts) || 0))
+          : 1,
         instructions,
         sourceExamId: resolvedSourceExamId,
         bankSoalName: resolvedBankSoalName,
@@ -482,6 +496,10 @@ export const AdminPortal: React.FC = () => {
         token: examForm.token,
         showExplanationAfterSubmit: examForm.showExplanationAfterSubmit,
         minHalfDurationSubmitRequired: examForm.minHalfDurationSubmitRequired,
+        allowMultipleAttempts: examForm.allowMultipleAttempts,
+        maxAttempts: examForm.allowMultipleAttempts
+          ? Math.max(0, Math.floor(Number(examForm.maxAttempts) || 0))
+          : 1,
         instructions,
         sourceExamId: resolvedSourceExamId,
         bankSoalName: resolvedBankSoalName,
@@ -1513,6 +1531,19 @@ export const AdminPortal: React.FC = () => {
                                           1/2 Waktu (ON)
                                         </span>
                                       )}
+                                      {ex.allowMultipleAttempts && (
+                                        <span
+                                          className="inline-flex items-center gap-1 text-[10px] font-semibold text-violet-700 bg-violet-50 px-1.5 py-0.5 rounded border border-violet-200"
+                                          title="Siswa diperbolehkan mengerjakan paket ujian ini lebih dari satu kali"
+                                        >
+                                          <Repeat className="w-2.5 h-2.5" />
+                                          <span>
+                                            {ex.maxAttempts && ex.maxAttempts > 0
+                                              ? `Ulang Maks ${ex.maxAttempts}x`
+                                              : 'Ulang Bebas (∞)'}
+                                          </span>
+                                        </span>
+                                      )}
                                     </div>
                                   </td>
 
@@ -1734,6 +1765,19 @@ export const AdminPortal: React.FC = () => {
                                 {ex.minHalfDurationSubmitRequired && (
                                   <span className="text-xs font-semibold text-emerald-700 bg-emerald-50 px-2.5 py-0.5 rounded border border-emerald-200">
                                     1/2 Waktu (ON)
+                                  </span>
+                                )}
+                                {ex.allowMultipleAttempts && (
+                                  <span
+                                    className="inline-flex items-center gap-1 text-xs font-semibold text-violet-700 bg-violet-50 px-2.5 py-0.5 rounded border border-violet-200"
+                                    title="Siswa diperbolehkan mengerjakan paket ujian ini lebih dari satu kali"
+                                  >
+                                    <Repeat className="w-3 h-3" />
+                                    <span>
+                                      {ex.maxAttempts && ex.maxAttempts > 0
+                                        ? `Kerjakan Berulang (Maks ${ex.maxAttempts}x)`
+                                        : 'Kerjakan Berulang (Tak Terbatas)'}
+                                    </span>
                                   </span>
                                 )}
                                 <button
@@ -2646,6 +2690,151 @@ export const AdminPortal: React.FC = () => {
                       <strong>{Math.ceil(examForm.durationMinutes / 2)} menit</strong>) telah berjalan.
                     </p>
                   </div>
+                </div>
+              </div>
+
+              {/* Pengaturan Pengerjaan Berulang (Multi-Attempt Manual Setting) */}
+              <div className="p-3.5 sm:p-4 rounded-xl border border-violet-200 bg-violet-50/50 space-y-3">
+                <div className="flex items-start sm:items-center justify-between gap-3">
+                  <div className="flex items-start sm:items-center gap-2 min-w-0">
+                    <Repeat className="w-4 h-4 text-violet-700 shrink-0 mt-0.5 sm:mt-0" />
+                    <span className="font-bold text-xs sm:text-sm text-violet-950">
+                      Pengaturan Pengerjaan Ujian Berulang (Multi-Percobaan)
+                    </span>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setExamForm({
+                        ...examForm,
+                        allowMultipleAttempts: !examForm.allowMultipleAttempts,
+                        maxAttempts:
+                          !examForm.allowMultipleAttempts && examForm.maxAttempts === 1
+                            ? 2
+                            : examForm.maxAttempts,
+                      })
+                    }
+                    className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-violet-600 focus:ring-offset-2 ${
+                      examForm.allowMultipleAttempts ? 'bg-violet-600' : 'bg-slate-300'
+                    }`}
+                    role="switch"
+                    aria-checked={examForm.allowMultipleAttempts}
+                    title="Aktifkan agar siswa dapat mengerjakan ujian ini lebih dari 1 kali"
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
+                        examForm.allowMultipleAttempts ? 'translate-x-5' : 'translate-x-0'
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                <div className="p-3 bg-white rounded-lg border border-slate-200 space-y-3">
+                  <div className="text-xs space-y-1">
+                    <div className="font-bold text-slate-900 flex flex-wrap items-center gap-1.5">
+                      <span>Izinkan Siswa Mengerjakan Paket Ujian Beberapa Kali</span>
+                      <span
+                        className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                          examForm.allowMultipleAttempts
+                            ? 'bg-violet-100 text-violet-800 border border-violet-300'
+                            : 'bg-slate-100 text-slate-600 border border-slate-300'
+                        }`}
+                      >
+                        {examForm.allowMultipleAttempts
+                          ? examForm.maxAttempts > 0
+                            ? `ON (Maks ${examForm.maxAttempts}x)`
+                            : 'ON (Tak Terbatas ∞)'
+                          : 'OFF (Hanya 1x)'}
+                      </span>
+                    </div>
+                    <p className="text-slate-500 leading-relaxed">
+                      {examForm.allowMultipleAttempts
+                        ? 'Siswa dapat mengulang ujian selama sesi masih dibuka. Seluruh riwayat percobaan tersimpan dan nilai terbaik otomatis tercatat pada rekap nilai.'
+                        : 'Mode standar: setiap siswa hanya diperbolehkan mengerjakan paket ujian ini sebanyak 1 kali.'}
+                    </p>
+                  </div>
+
+                  {examForm.allowMultipleAttempts && (
+                    <div className="pt-2.5 border-t border-slate-100 space-y-2.5">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                        <label className="text-xs font-bold text-slate-700">
+                          Batas Maksimal Pengerjaan (Setting Manual)
+                        </label>
+                        <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-violet-800 cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            checked={examForm.maxAttempts === 0}
+                            onChange={(e) =>
+                              setExamForm({
+                                ...examForm,
+                                maxAttempts: e.target.checked ? 0 : 2,
+                              })
+                            }
+                            className="w-3.5 h-3.5 text-violet-600 rounded focus:ring-violet-500 cursor-pointer"
+                          />
+                          <span>Tidak Terbatas (Bebas Mengulang ∞)</span>
+                        </label>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <div className="flex items-center gap-2">
+                          <input
+                            type="number"
+                            min={1}
+                            max={99}
+                            disabled={examForm.maxAttempts === 0}
+                            value={examForm.maxAttempts === 0 ? '' : examForm.maxAttempts}
+                            placeholder={examForm.maxAttempts === 0 ? '∞' : '2'}
+                            onChange={(e) => {
+                              const raw = parseInt(e.target.value, 10);
+                              setExamForm({
+                                ...examForm,
+                                maxAttempts: Number.isNaN(raw)
+                                  ? 1
+                                  : Math.max(1, Math.min(99, raw)),
+                              });
+                            }}
+                            className="w-24 px-3 py-1.5 bg-slate-50 border border-slate-300 rounded-lg font-mono font-bold text-sm text-slate-900 disabled:opacity-50 disabled:bg-slate-100"
+                          />
+                          <span className="text-xs font-medium text-slate-600">
+                            kali pengerjaan
+                          </span>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-1.5 ml-auto">
+                          {[2, 3, 5, 10].map((preset) => (
+                            <button
+                              key={preset}
+                              type="button"
+                              onClick={() =>
+                                setExamForm({ ...examForm, maxAttempts: preset })
+                              }
+                              className={`px-2.5 py-1 rounded-md text-[11px] font-bold border transition-colors cursor-pointer ${
+                                examForm.maxAttempts === preset
+                                  ? 'bg-violet-600 text-white border-violet-600'
+                                  : 'bg-slate-50 text-slate-700 border-slate-300 hover:bg-violet-50 hover:border-violet-300'
+                              }`}
+                            >
+                              {preset}x
+                            </button>
+                          ))}
+                          <button
+                            type="button"
+                            onClick={() => setExamForm({ ...examForm, maxAttempts: 0 })}
+                            className={`px-2.5 py-1 rounded-md text-[11px] font-bold border transition-colors cursor-pointer ${
+                              examForm.maxAttempts === 0
+                                ? 'bg-violet-600 text-white border-violet-600'
+                                : 'bg-slate-50 text-slate-700 border-slate-300 hover:bg-violet-50 hover:border-violet-300'
+                            }`}
+                          >
+                            ∞ Bebas
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  )}
                 </div>
               </div>
 

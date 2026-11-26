@@ -165,6 +165,8 @@ CREATE TABLE IF NOT EXISTS public.exams (
   passing_score NUMERIC(5,2) NOT NULL DEFAULT 75,
   show_explanation_after_submit BOOLEAN NOT NULL DEFAULT TRUE,
   min_half_duration_submit BOOLEAN NOT NULL DEFAULT FALSE,
+  allow_multiple_attempts BOOLEAN NOT NULL DEFAULT FALSE,
+  max_attempts INTEGER NOT NULL DEFAULT 0,
   instructions JSONB NOT NULL DEFAULT '[]'::jsonb,
   source_exam_id TEXT,
   bank_soal_name TEXT,
@@ -176,6 +178,8 @@ ALTER TABLE public.exams ADD COLUMN IF NOT EXISTS exam_date TEXT;
 ALTER TABLE public.exams ADD COLUMN IF NOT EXISTS start_time TEXT;
 ALTER TABLE public.exams ADD COLUMN IF NOT EXISTS end_time TEXT;
 ALTER TABLE public.exams ADD COLUMN IF NOT EXISTS min_half_duration_submit BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE public.exams ADD COLUMN IF NOT EXISTS allow_multiple_attempts BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE public.exams ADD COLUMN IF NOT EXISTS max_attempts INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE public.exams ADD COLUMN IF NOT EXISTS source_exam_id TEXT;
 ALTER TABLE public.exams ADD COLUMN IF NOT EXISTS bank_soal_name TEXT;
 

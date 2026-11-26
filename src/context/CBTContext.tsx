@@ -28,6 +28,8 @@ import {
   parseTimestampMs,
   supabase,
   SupabaseConnectionState,
+  SupabaseDetailedCheckResult,
+  SupabaseErrorCategory,
   supabaseService,
   TableHealthStatus,
 } from '../lib/supabase';
@@ -94,6 +96,16 @@ interface CBTContextType {
   refreshFromSupabase: () => Promise<void>;
   pushAllToSupabase: () => Promise<void>;
   checkAndAutoCreateTables: () => Promise<void>;
+
+  // Supabase Database Connection Diagnostics & Health Check
+  connectionDetails: SupabaseDetailedCheckResult | null;
+  isCheckingConnection: boolean;
+  connectionRetryInfo: { current: number; max: number; nextDelayMs: number } | null;
+  checkSupabaseConnection: (options?: {
+    force?: boolean;
+    withRetry?: boolean;
+  }) => Promise<SupabaseDetailedCheckResult>;
+  retrySupabaseConnection: () => Promise<SupabaseDetailedCheckResult>;
 
   // Supabase Realtime Connection & Live Sync
   realtimeStatus: SupabaseRealtimeStatus;
@@ -887,6 +899,31 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       ? 'Memeriksa koneksi ke database Supabase...'
       : 'Variabel VITE_SUPABASE_URL dan VITE_SUPABASE_ANON_KEY belum diatur.'
   );
+  const [connectionDetails, setConnectionDetails] = useState<SupabaseDetailedCheckResult | null>(() => {
+    if (!isSupabaseConfigured()) {
+      return {
+        state: 'unconfigured',
+        displayStatus: 'Belum Dikonfigurasi',
+        message:
+          'Variabel environment VITE_SUPABASE_URL dan VITE_SUPABASE_ANON_KEY belum diatur.',
+        latencyMs: 0,
+        checkedAt: new Date().toISOString(),
+        errorCategory: 'unconfigured',
+        suggestedAction:
+          'Buka file .env dan isi VITE_SUPABASE_URL serta VITE_SUPABASE_ANON_KEY.',
+      };
+    }
+    return null;
+  });
+  const [isCheckingConnection, setIsCheckingConnection] = useState<boolean>(false);
+  const [connectionRetryInfo, setConnectionRetryInfo] = useState<{
+    current: number;
+    max: number;
+    nextDelayMs: number;
+  } | null>(null);
+
+  const isConnectionCheckRunningRef = useRef<boolean>(false);
+  const lastConnectionCheckTimestampRef = useRef<number>(0);
   const [isSyncingSupabase, setIsSyncingSupabase] = useState<boolean>(false);
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const [tableHealth, setTableHealth] = useState<TableHealthStatus[]>([]);
@@ -1335,9 +1372,11 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setTableHealth(healthCheck.tables);
     setAllTablesReady(healthCheck.allReady);
 
-    const conn = await supabaseService.checkConnection();
+    const conn = await supabaseService.checkConnectionDetailed();
+    setConnectionDetails(conn);
     setSupabaseState(conn.state);
     setSupabaseMessage(conn.message);
+    lastConnectionCheckTimestampRef.current = Date.now();
 
     if (conn.state === 'connected') {
       if (!healthCheck.allReady) {
@@ -1682,6 +1721,99 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
     return res;
   }, [currentUser, showToast]);
+
+  const checkSupabaseConnection = useCallback(
+    async (options?: {
+      force?: boolean;
+      withRetry?: boolean;
+    }): Promise<SupabaseDetailedCheckResult> => {
+      // Cegah klik berulang selama proses pemeriksaan berlangsung
+      if (isConnectionCheckRunningRef.current) {
+        if (connectionDetails) return connectionDetails;
+      }
+
+      isConnectionCheckRunningRef.current = true;
+      setIsCheckingConnection(true);
+      setConnectionRetryInfo(null);
+
+      try {
+        let result: SupabaseDetailedCheckResult;
+        if (options?.withRetry) {
+          result = await supabaseService.checkConnectionWithRetry({
+            maxAttempts: 3,
+            onAttempt: (attempt, max, nextDelay) => {
+              setConnectionRetryInfo({ current: attempt, max, nextDelayMs: nextDelay });
+            },
+          });
+        } else {
+          result = await supabaseService.checkConnectionDetailed();
+        }
+
+        setConnectionDetails(result);
+        setSupabaseState(result.state);
+        setSupabaseMessage(result.message);
+        lastConnectionCheckTimestampRef.current = Date.now();
+
+        // Jika berhasil terhubung kembali, perbarui status antarmuka dan kesehatan tabel secara otomatis
+        if (result.state === 'connected') {
+          void supabaseService.checkAllTablesHealth().then((health) => {
+            setTableHealth(health.tables);
+            setAllTablesReady(health.allReady);
+          });
+        }
+
+        return result;
+      } finally {
+        setIsCheckingConnection(false);
+        setConnectionRetryInfo(null);
+        isConnectionCheckRunningRef.current = false;
+      }
+    },
+    [connectionDetails]
+  );
+
+  const retrySupabaseConnection = useCallback(async (): Promise<SupabaseDetailedCheckResult> => {
+    return checkSupabaseConnection({ force: true, withRetry: true });
+  }, [checkSupabaseConnection]);
+
+  // Pemeriksaan Berkala: Health check otomatis setiap 5 menit saat aplikasi aktif
+  // Hentikan/lewati saat tab browser tidak aktif (hidden) untuk menghemat sumber daya
+  useEffect(() => {
+    if (!isSupabaseConfigured()) return;
+
+    const PERIODIC_CHECK_INTERVAL_MS = 5 * 60 * 1000; // 5 menit
+
+    const intervalId = setInterval(() => {
+      // 1. Lewati jika tab sedang diminimalkan atau tidak aktif
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        return;
+      }
+
+      // 2. Cegah banyak kueri bersamaan
+      if (isConnectionCheckRunningRef.current) {
+        return;
+      }
+
+      void checkSupabaseConnection();
+    }, PERIODIC_CHECK_INTERVAL_MS);
+
+    // Ketika tab kembali dibuka (visibilitychange) setelah waktu lama, periksa kembali
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        const elapsed = Date.now() - lastConnectionCheckTimestampRef.current;
+        if (elapsed >= PERIODIC_CHECK_INTERVAL_MS && !isConnectionCheckRunningRef.current) {
+          void checkSupabaseConnection();
+        }
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    return () => {
+      clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [checkSupabaseConnection]);
 
   useEffect(() => {
     if (isSupabaseConfigured()) {
@@ -2762,7 +2894,7 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       };
     }
 
-    const existingSession = sessions.find(
+    const matchingSessions = sessions.filter(
       (s) =>
         s.examId === examId &&
         (s.studentId === currentUser.id ||
@@ -2775,13 +2907,24 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               currentUser.nomorPeserta.toLowerCase()))
     );
 
-    if (
-      existingSession &&
-      (existingSession.status === 'completed' || existingSession.status === 'timed_out')
-    ) {
+    const inProgressSession = matchingSessions.find((s) => s.status === 'in_progress');
+    const completedCount = matchingSessions.filter(
+      (s) => s.status === 'completed' || s.status === 'timed_out'
+    ).length;
+
+    const isMultiAttemptAllowed = Boolean(exam.allowMultipleAttempts);
+    const maxAllowedAttempts = isMultiAttemptAllowed
+      ? exam.maxAttempts && exam.maxAttempts > 0
+        ? exam.maxAttempts
+        : Infinity
+      : 1;
+
+    if (!inProgressSession && completedCount >= maxAllowedAttempts) {
       return {
         ok: false,
-        message: 'Anda telah menyelesaikan paket ujian ini.',
+        message: isMultiAttemptAllowed
+          ? `Anda telah mencapai batas maksimal pengerjaan (${completedCount}/${maxAllowedAttempts} kali) untuk paket ujian ini.`
+          : 'Anda telah menyelesaikan paket ujian ini.',
       };
     }
 
@@ -2792,8 +2935,8 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       };
     }
 
-    if (existingSession && existingSession.status === 'in_progress') {
-      return { ok: true, session: existingSession };
+    if (inProgressSession) {
+      return { ok: true, session: inProgressSession };
     }
 
     const matchedStudent =
@@ -2810,8 +2953,9 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     const metrics = calculateSessionMetrics(examQuestions, {});
     const nowIso = new Date().toISOString();
+    const attemptNumber = completedCount + 1;
     const newSession: ExamSession = {
-      id: `ses-${Date.now()}`,
+      id: `ses-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       examId: exam.id,
       studentId: matchedStudent.id,
       studentName: matchedStudent.name,
@@ -2842,8 +2986,10 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     // Notifikasi Proktor saat Siswa Masuk Ujian
     addProctorAlert({
       type: 'student_enter',
-      title: '🚀 Siswa Masuk Ujian',
-      message: `Siswa ${matchedStudent.name} (${matchedStudent.kelas}) login & mulai pengerjaan [${exam.code}].`,
+      title: attemptNumber > 1 ? `🚀 Siswa Mengulang Ujian (#${attemptNumber})` : '🚀 Siswa Masuk Ujian',
+      message: `Siswa ${matchedStudent.name} (${matchedStudent.kelas}) login & mulai pengerjaan [${exam.code}]${
+        attemptNumber > 1 ? ` (Percobaan ke-${attemptNumber})` : ''
+      }.`,
       studentName: matchedStudent.name,
       studentKelas: matchedStudent.kelas,
       studentNomorPeserta: matchedStudent.nomorPeserta,
@@ -3736,6 +3882,11 @@ export const CBTProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         refreshFromSupabase,
         pushAllToSupabase,
         checkAndAutoCreateTables,
+        connectionDetails,
+        isCheckingConnection,
+        connectionRetryInfo,
+        checkSupabaseConnection,
+        retrySupabaseConnection,
         realtimeStatus,
         realtimeEventsCount,
         lastRealtimeEvent,

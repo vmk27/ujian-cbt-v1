@@ -14,6 +14,7 @@ import {
 import { useCBT } from '../../context/CBTContext';
 import { INITIAL_APP_SETTINGS } from '../../data/seedData';
 import { AppSettings } from '../../types/cbt';
+import { SupabaseConnectionPanel } from './SupabaseConnectionPanel';
 
 export const AppSettingsTab: React.FC = () => {
   const { appSettings, updateAppSettings, generateNextStudentNomorPeserta } = useCBT();
@@ -111,6 +112,9 @@ export const AppSettingsTab: React.FC = () => {
           </p>
         </div>
       </div>
+
+      {/* Panel Status & Manajemen Koneksi Supabase */}
+      <SupabaseConnectionPanel title="Manajemen & Pemeriksaan Koneksi Database Supabase" />
 
       {/* Main Form */}
       <form onSubmit={handleSubmit} className="grid grid-cols-1 lg:grid-cols-2 gap-6">

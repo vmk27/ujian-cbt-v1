@@ -19,6 +19,7 @@ import {
   UploadCloud,
   ChevronDown,
   Lock,
+  Repeat,
 } from 'lucide-react';
 import { useCBT } from '../../context/CBTContext';
 import { ExamPackage } from '../../types/cbt';
@@ -99,9 +100,29 @@ export const StudentPortal: React.FC = () => {
     const ex = exams.find((e) => e.id === s.examId);
     return ex ? canStudentAccessExam(currentUser, ex, classes) : allowedExamIds.has(s.examId);
   });
-  const completedSessions = studentSessions.filter(
-    (s) => s.status === 'completed' || s.status === 'timed_out'
-  );
+  const completedSessions = studentSessions
+    .filter((s) => s.status === 'completed' || s.status === 'timed_out')
+    .sort(
+      (a, b) =>
+        new Date(b.submittedAt || b.startedAt).getTime() -
+        new Date(a.submittedAt || a.startedAt).getTime()
+    );
+  const attemptNumberBySessionId = new Map<string, number>();
+  {
+    const byExam = new Map<string, typeof studentSessions>();
+    for (const ses of studentSessions) {
+      const arr = byExam.get(ses.examId) || [];
+      arr.push(ses);
+      byExam.set(ses.examId, arr);
+    }
+    for (const list of byExam.values()) {
+      const asc = [...list].sort(
+        (a, b) =>
+          new Date(a.startedAt).getTime() - new Date(b.startedAt).getTime()
+      );
+      asc.forEach((s, idx) => attemptNumberBySessionId.set(s.id, idx + 1));
+    }
+  }
   const avgScore =
     completedSessions.length > 0
       ? Math.round(
@@ -375,19 +396,48 @@ export const StudentPortal: React.FC = () => {
             <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
               {visibleExams.map((exam) => {
                 const examQuestions = getQuestionsByExam(exam.id);
-                const mySession = studentSessions.find((s) => s.examId === exam.id);
-                const isCompleted =
-                  mySession?.status === 'completed' || mySession?.status === 'timed_out';
-                const isInProgress = mySession?.status === 'in_progress';
-                const isPassed = isCompleted && (mySession?.score ?? 0) >= exam.passingScore;
+                const myExamSessions = studentSessions
+                  .filter((s) => s.examId === exam.id)
+                  .sort(
+                    (a, b) =>
+                      new Date(b.startedAt).getTime() -
+                      new Date(a.startedAt).getTime()
+                  );
+                const inProgressSession = myExamSessions.find(
+                  (s) => s.status === 'in_progress'
+                );
+                const completedExamSessions = myExamSessions.filter(
+                  (s) => s.status === 'completed' || s.status === 'timed_out'
+                );
+                const attemptCount = completedExamSessions.length;
+                const latestCompletedSession = completedExamSessions[0];
+                const bestScore =
+                  completedExamSessions.length > 0
+                    ? Math.max(...completedExamSessions.map((s) => s.score))
+                    : 0;
+                const isMultiAttempt = Boolean(exam.allowMultipleAttempts);
+                const maxAllowed = isMultiAttempt
+                  ? exam.maxAttempts && exam.maxAttempts > 0
+                    ? exam.maxAttempts
+                    : Infinity
+                  : 1;
+                const isCompleted = !inProgressSession && attemptCount > 0;
+                const isInProgress = Boolean(inProgressSession);
+                const isPassed = isCompleted && bestScore >= exam.passingScore;
                 const statusInfo = getExamStatusInfo(exam);
                 const isClosed = statusInfo.isClosed;
+                const canRetake =
+                  !isClosed &&
+                  !isInProgress &&
+                  attemptCount > 0 &&
+                  attemptCount < maxAllowed;
+                const hasReachedLimit = attemptCount >= maxAllowed;
 
                 return (
                   <div
                     key={exam.id}
                     className={`rounded-xl border p-6 flex flex-col justify-between gap-5 transition-all ${
-                      isClosed && !isCompleted
+                      isClosed && !isCompleted && !isInProgress
                         ? 'bg-slate-100/90 border-slate-300 shadow-none hover:border-slate-400'
                         : 'bg-white border-slate-200 shadow-2xs hover:border-blue-300 hover:shadow-xs'
                     }`}
@@ -397,7 +447,7 @@ export const StudentPortal: React.FC = () => {
                         <div className="flex flex-wrap items-center gap-2">
                           <span
                             className={`font-mono text-xs font-bold uppercase px-2.5 py-1 rounded border ${
-                              isClosed && !isCompleted
+                              isClosed && !isCompleted && !isInProgress
                                 ? 'bg-slate-200 text-slate-600 border-slate-300'
                                 : 'bg-blue-50 text-blue-700 border-blue-200'
                             }`}
@@ -406,7 +456,7 @@ export const StudentPortal: React.FC = () => {
                           </span>
                           <span
                             className={`text-xs font-semibold px-2.5 py-1 rounded ${
-                              isClosed && !isCompleted
+                              isClosed && !isCompleted && !isInProgress
                                 ? 'bg-slate-200/80 text-slate-600'
                                 : 'bg-slate-100 text-slate-600'
                             }`}
@@ -427,12 +477,19 @@ export const StudentPortal: React.FC = () => {
                             }`}
                           >
                             <CheckCircle2 className="w-3.5 h-3.5" />
-                            <span>Selesai • Nilai: {mySession?.score}</span>
+                            <span>
+                              {isMultiAttempt
+                                ? `Selesai (${attemptCount}x) • Terbaik: ${bestScore}`
+                                : `Selesai • Nilai: ${latestCompletedSession?.score ?? bestScore}`}
+                            </span>
                           </span>
                         ) : isInProgress ? (
                           <span className="inline-flex items-center gap-1 text-xs font-bold px-2.5 py-1 rounded bg-amber-50 text-amber-800 border border-amber-300">
                             <Clock className="w-3.5 h-3.5" />
-                            <span>Sedang Dikerjakan</span>
+                            <span>
+                              Sedang Dikerjakan
+                              {attemptCount > 0 ? ` (Ke-${attemptCount + 1})` : ''}
+                            </span>
                           </span>
                         ) : isClosed ? (
                           <span
@@ -457,24 +514,52 @@ export const StudentPortal: React.FC = () => {
 
                       <h3
                         className={`text-base font-bold leading-snug ${
-                          isClosed && !isCompleted ? 'text-slate-700' : 'text-slate-900'
+                          isClosed && !isCompleted && !isInProgress
+                            ? 'text-slate-700'
+                            : 'text-slate-900'
                         }`}
                       >
                         {exam.title}
                       </h3>
 
                       {/* Notifikasi Khusus saat Ujian Ditutup / Waktu Selesai */}
-                      {isClosed && !isCompleted && (
+                      {isClosed && !isCompleted && !isInProgress && (
                         <div className="p-2.5 rounded-lg bg-slate-200/80 border border-slate-300 flex items-center gap-2 text-xs text-slate-700 font-medium">
                           <Lock className="w-4 h-4 text-slate-500 shrink-0" />
                           <span>{statusInfo.statusReason}</span>
                         </div>
                       )}
 
+                      {/* Info Multi-Attempt (Pengerjaan Berulang) */}
+                      {isMultiAttempt && (
+                        <div
+                          className={`p-2.5 rounded-lg border flex flex-wrap items-center justify-between gap-2 text-xs ${
+                            isClosed && !isCompleted && !isInProgress
+                              ? 'bg-slate-200/60 border-slate-300 text-slate-600'
+                              : 'bg-violet-50/80 border-violet-200 text-violet-900'
+                          }`}
+                        >
+                          <div className="flex items-center gap-1.5 font-semibold">
+                            <Repeat className="w-3.5 h-3.5 text-violet-600 shrink-0" />
+                            <span>
+                              Bisa Dikerjakan Berulang (
+                              {Number.isFinite(maxAllowed)
+                                ? `Maks ${maxAllowed}x`
+                                : 'Tak Terbatas ∞'}
+                              )
+                            </span>
+                          </div>
+                          <span className="font-mono font-bold text-[11px]">
+                            Dikerjakan: {attemptCount}
+                            {Number.isFinite(maxAllowed) ? `/${maxAllowed}` : ''} kali
+                          </span>
+                        </div>
+                      )}
+
                       {/* Jadwal Ujian Info Banner */}
                       <div
                         className={`p-2.5 rounded-lg border flex flex-wrap items-center justify-between gap-2 text-xs ${
-                          isClosed && !isCompleted
+                          isClosed && !isCompleted && !isInProgress
                             ? 'bg-slate-200/70 border-slate-300 text-slate-700'
                             : 'bg-blue-50/70 border-blue-200/80 text-slate-700'
                         }`}
@@ -482,7 +567,9 @@ export const StudentPortal: React.FC = () => {
                         <div className="flex items-center gap-1.5">
                           <Calendar
                             className={`w-3.5 h-3.5 shrink-0 ${
-                              isClosed && !isCompleted ? 'text-slate-500' : 'text-blue-600'
+                              isClosed && !isCompleted && !isInProgress
+                                ? 'text-slate-500'
+                                : 'text-blue-600'
                             }`}
                           />
                           <span>
@@ -501,12 +588,16 @@ export const StudentPortal: React.FC = () => {
                         </div>
                         <div
                           className={`flex items-center gap-1 font-mono font-bold ${
-                            isClosed && !isCompleted ? 'text-slate-800' : 'text-blue-800'
+                            isClosed && !isCompleted && !isInProgress
+                              ? 'text-slate-800'
+                              : 'text-blue-800'
                           }`}
                         >
                           <Clock
                             className={`w-3.5 h-3.5 shrink-0 ${
-                              isClosed && !isCompleted ? 'text-slate-500' : 'text-blue-600'
+                              isClosed && !isCompleted && !isInProgress
+                                ? 'text-slate-500'
+                                : 'text-blue-600'
                             }`}
                           />
                           <span>
@@ -520,7 +611,7 @@ export const StudentPortal: React.FC = () => {
                       {/* Status Pembahasan Soal Badge */}
                       <div
                         className={`flex items-center justify-between gap-2 text-xs px-2.5 py-1.5 rounded-lg border ${
-                          isClosed && !isCompleted
+                          isClosed && !isCompleted && !isInProgress
                             ? 'bg-slate-200/60 border-slate-300'
                             : 'bg-slate-50 border-slate-200/80'
                         }`}
@@ -542,7 +633,7 @@ export const StudentPortal: React.FC = () => {
                       <div className="grid grid-cols-3 gap-2 pt-1 text-xs text-slate-600">
                         <div
                           className={`p-2.5 rounded-lg border ${
-                            isClosed && !isCompleted
+                            isClosed && !isCompleted && !isInProgress
                               ? 'bg-slate-200/60 border-slate-300'
                               : 'bg-slate-50 border-slate-200/70'
                           }`}
@@ -556,7 +647,7 @@ export const StudentPortal: React.FC = () => {
                         </div>
                         <div
                           className={`p-2.5 rounded-lg border ${
-                            isClosed && !isCompleted
+                            isClosed && !isCompleted && !isInProgress
                               ? 'bg-slate-200/60 border-slate-300'
                               : 'bg-slate-50 border-slate-200/70'
                           }`}
@@ -570,7 +661,7 @@ export const StudentPortal: React.FC = () => {
                         </div>
                         <div
                           className={`p-2.5 rounded-lg border ${
-                            isClosed && !isCompleted
+                            isClosed && !isCompleted && !isInProgress
                               ? 'bg-slate-200/60 border-slate-300'
                               : 'bg-slate-50 border-slate-200/70'
                           }`}
@@ -589,33 +680,52 @@ export const StudentPortal: React.FC = () => {
                     <div className="pt-4 border-t border-slate-200/80 flex flex-wrap items-center justify-between gap-2.5">
                       <div className="flex items-center gap-2 text-xs">
                         <KeyRound className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                        <span className="text-slate-500">Validasi Token Proktor</span>
+                        <span className="text-slate-500">
+                          {isCompleted && isMultiAttempt && hasReachedLimit
+                            ? 'Batas percobaan tercapai'
+                            : isCompleted && isMultiAttempt && isClosed
+                            ? 'Sesi ditutup (riwayat tersimpan)'
+                            : 'Validasi Token Proktor'}
+                        </span>
                       </div>
 
-                      {isCompleted ? (
-                        <button
-                          type="button"
-                          onClick={() => setReviewSessionId(mySession.id)}
-                          className={`w-full sm:w-auto px-4 py-2.5 rounded-lg text-white text-xs font-bold flex items-center justify-center gap-2 transition-colors cursor-pointer ${
-                            exam.showExplanationAfterSubmit
-                              ? 'bg-slate-900 hover:bg-slate-800'
-                              : 'bg-indigo-900 hover:bg-indigo-800'
-                          }`}
-                        >
-                          <Eye className="w-4 h-4 shrink-0" />
-                          <span>
-                            {exam.showExplanationAfterSubmit
-                              ? 'Lihat Nilai & Pembahasan'
-                              : 'Lihat Nilai Akhir'}
-                          </span>
-                        </button>
-                      ) : isInProgress ? (
+                      {isCompleted && latestCompletedSession ? (
                         <div className="w-full sm:w-auto flex flex-wrap items-center gap-2">
-                          {Object.keys(mySession.answers || {}).length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setReviewSessionId(latestCompletedSession.id)}
+                            className={`flex-1 sm:flex-none px-4 py-2.5 rounded-lg text-white text-xs font-bold flex items-center justify-center gap-2 transition-colors cursor-pointer ${
+                              exam.showExplanationAfterSubmit
+                                ? 'bg-slate-900 hover:bg-slate-800'
+                                : 'bg-indigo-900 hover:bg-indigo-800'
+                            }`}
+                          >
+                            <Eye className="w-4 h-4 shrink-0" />
+                            <span>
+                              {exam.showExplanationAfterSubmit
+                                ? 'Lihat Nilai & Pembahasan'
+                                : 'Lihat Nilai Akhir'}
+                            </span>
+                          </button>
+
+                          {canRetake && (
+                            <button
+                              type="button"
+                              onClick={() => handleOpenTokenModal(exam)}
+                              className="flex-1 sm:flex-none px-4 py-2.5 rounded-lg bg-violet-600 hover:bg-violet-700 text-white text-xs font-bold flex items-center justify-center gap-2 shadow-2xs transition-colors cursor-pointer"
+                            >
+                              <Repeat className="w-4 h-4 shrink-0" />
+                              <span>Kerjakan Ulang (Ke-{attemptCount + 1})</span>
+                            </button>
+                          )}
+                        </div>
+                      ) : isInProgress && inProgressSession ? (
+                        <div className="w-full sm:w-auto flex flex-wrap items-center gap-2">
+                          {Object.keys(inProgressSession.answers || {}).length > 0 && (
                             <button
                               type="button"
                               onClick={() => {
-                                const done = submitExamSession(mySession.id, false);
+                                const done = submitExamSession(inProgressSession.id, false);
                                 if (done) {
                                   void syncDeviceSessionsToServer(done.id);
                                   setReviewSessionId(done.id);
@@ -627,13 +737,13 @@ export const StudentPortal: React.FC = () => {
                               <UploadCloud className="w-3.5 h-3.5 shrink-0" />
                               <span>
                                 Kumpulkan & Kirim Nilai (
-                                {Object.keys(mySession.answers || {}).length} Terjawab)
+                                {Object.keys(inProgressSession.answers || {}).length} Terjawab)
                               </span>
                             </button>
                           )}
                           <button
                             type="button"
-                            onClick={() => setActiveSessionId(mySession.id)}
+                            onClick={() => setActiveSessionId(inProgressSession.id)}
                             className="flex-1 sm:flex-none px-4 py-2.5 rounded-lg bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold flex items-center justify-center gap-2 transition-colors cursor-pointer"
                           >
                             <RotateCcw className="w-4 h-4 shrink-0" />
@@ -698,11 +808,19 @@ export const StudentPortal: React.FC = () => {
                       const ex = exams.find((e) => e.id === ses.examId);
                       const kkm = ex?.passingScore ?? 75;
                       const passed = ses.score >= kkm;
+                      const attemptNum = attemptNumberBySessionId.get(ses.id) || 1;
                       return (
                         <tr key={ses.id} className="hover:bg-slate-50/80">
                           <td className="py-3.5 px-5">
-                            <div className="font-bold text-slate-900">
-                              {ex?.title || 'Paket Ujian'}
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-bold text-slate-900">
+                                {ex?.title || 'Paket Ujian'}
+                              </span>
+                              {(ex?.allowMultipleAttempts || attemptNum > 1) && (
+                                <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold bg-violet-50 text-violet-700 border border-violet-200">
+                                  Percobaan #{attemptNum}
+                                </span>
+                              )}
                             </div>
                             <div className="text-xs font-mono text-slate-500">
                               {ex?.code} • {ex?.subject}
@@ -830,6 +948,23 @@ export const StudentPortal: React.FC = () => {
                     {selectedExamForToken.passingScore}
                   </span>
                 </div>
+                {selectedExamForToken.allowMultipleAttempts && (
+                  <div className="flex flex-col sm:flex-row sm:justify-between gap-0.5 pt-2 border-t border-slate-200">
+                    <span className="text-slate-500">Percobaan Pengerjaan:</span>
+                    <span className="font-mono font-bold text-violet-700 sm:text-right">
+                      Ke-
+                      {studentSessions.filter(
+                        (s) =>
+                          s.examId === selectedExamForToken.id &&
+                          (s.status === 'completed' || s.status === 'timed_out')
+                      ).length + 1}
+                      {selectedExamForToken.maxAttempts &&
+                      selectedExamForToken.maxAttempts > 0
+                        ? ` dari Maks ${selectedExamForToken.maxAttempts}x`
+                        : ' (Tak Terbatas)'}
+                    </span>
+                  </div>
+                )}
               </div>
 
               {/* Instructions List */}

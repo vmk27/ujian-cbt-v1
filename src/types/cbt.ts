@@ -96,6 +96,8 @@ export interface ExamPackage {
   passingScore: number; // KKM (0-100)
   showExplanationAfterSubmit: boolean;
   minHalfDurationSubmitRequired?: boolean; // Pengaturan ON/OFF agar siswa tidak diperbolehkan selesai ujian sebelum 1/2 durasi waktu berjalan
+  allowMultipleAttempts?: boolean; // Pengaturan ON/OFF agar paket ujian dapat dikerjakan beberapa kali oleh siswa
+  maxAttempts?: number; // Batas maksimal pengerjaan manual (0 atau undefined = tidak terbatas saat allowMultipleAttempts = true)
   instructions: string[];
   sourceExamId?: string; // Referensi ID paket ujian sebelumnya atau '__TOPIC__' untuk penggunaan Bank Soal bersama lintas paket/jadwal
   bankSoalName?: string; // Nama Kelompok Bank Soal / Topik yang digunakan oleh paket & jadwal ujian ini

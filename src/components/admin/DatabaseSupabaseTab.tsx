@@ -23,6 +23,7 @@ import {
   BellRing,
 } from 'lucide-react';
 import { useCBT } from '../../context/CBTContext';
+import { SupabaseConnectionPanel } from './SupabaseConnectionPanel';
 import {
   getSupabaseProjectRef,
   mapAppSettingsToRow,
@@ -190,7 +191,7 @@ export const DatabaseSupabaseTab: React.FC = () => {
     for (const ex of exams) {
       const r = mapExamToRow(ex);
       lines.push(
-        `INSERT INTO public.exams (id, code, title, subject, kelas_target, exam_date, start_time, end_time, duration_minutes, token, status, passing_score, show_explanation_after_submit, instructions, source_exam_id, bank_soal_name, created_at) VALUES (${escapeSqlLiteral(
+        `INSERT INTO public.exams (id, code, title, subject, kelas_target, exam_date, start_time, end_time, duration_minutes, token, status, passing_score, show_explanation_after_submit, min_half_duration_submit, allow_multiple_attempts, max_attempts, instructions, source_exam_id, bank_soal_name, created_at) VALUES (${escapeSqlLiteral(
           r.id
         )}, ${escapeSqlLiteral(r.code)}, ${escapeSqlLiteral(
           r.title
@@ -204,11 +205,13 @@ export const DatabaseSupabaseTab: React.FC = () => {
           r.status
         )}, ${escapeSqlLiteral(r.passing_score)}, ${escapeSqlLiteral(
           r.show_explanation_after_submit
-        )}, ${escapeSqlLiteral(r.instructions)}, ${escapeSqlLiteral(
+        )}, ${escapeSqlLiteral(r.min_half_duration_submit)}, ${escapeSqlLiteral(
+          r.allow_multiple_attempts
+        )}, ${escapeSqlLiteral(r.max_attempts)}, ${escapeSqlLiteral(r.instructions)}, ${escapeSqlLiteral(
           r.source_exam_id
         )}, ${escapeSqlLiteral(r.bank_soal_name)}, ${escapeSqlLiteral(
           r.created_at
-        )}) ON CONFLICT (id) DO UPDATE SET code = EXCLUDED.code, title = EXCLUDED.title, subject = EXCLUDED.subject, kelas_target = EXCLUDED.kelas_target, exam_date = EXCLUDED.exam_date, start_time = EXCLUDED.start_time, end_time = EXCLUDED.end_time, duration_minutes = EXCLUDED.duration_minutes, token = EXCLUDED.token, status = EXCLUDED.status, passing_score = EXCLUDED.passing_score, show_explanation_after_submit = EXCLUDED.show_explanation_after_submit, instructions = EXCLUDED.instructions, source_exam_id = EXCLUDED.source_exam_id, bank_soal_name = EXCLUDED.bank_soal_name;`
+        )}) ON CONFLICT (id) DO UPDATE SET code = EXCLUDED.code, title = EXCLUDED.title, subject = EXCLUDED.subject, kelas_target = EXCLUDED.kelas_target, exam_date = EXCLUDED.exam_date, start_time = EXCLUDED.start_time, end_time = EXCLUDED.end_time, duration_minutes = EXCLUDED.duration_minutes, token = EXCLUDED.token, status = EXCLUDED.status, passing_score = EXCLUDED.passing_score, show_explanation_after_submit = EXCLUDED.show_explanation_after_submit, min_half_duration_submit = EXCLUDED.min_half_duration_submit, allow_multiple_attempts = EXCLUDED.allow_multiple_attempts, max_attempts = EXCLUDED.max_attempts, instructions = EXCLUDED.instructions, source_exam_id = EXCLUDED.source_exam_id, bank_soal_name = EXCLUDED.bank_soal_name;`
       );
     }
 
@@ -322,6 +325,9 @@ export const DatabaseSupabaseTab: React.FC = () => {
 
   return (
     <div className="space-y-6">
+      {/* Panel Status & Pemeriksaan Koneksi Supabase Real-Time */}
+      <SupabaseConnectionPanel title="Pemeriksaan & Status Koneksi Database Supabase" />
+
       {/* Top Status & Synchronization Banner */}
       <div className="bg-white rounded-xl border border-slate-200 p-6 space-y-5">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-5 border-b border-slate-100">

@@ -101,17 +101,26 @@ export const GradeReportTab: React.FC = () => {
 
     if (selectedExamId !== 'ALL' && selectedExam) {
       const kkm = selectedExam.passingScore || appSettings.defaultKkm || 75;
-      const examSessions = reconciledSessions.filter((s) => s.examId === selectedExam.id);
+      const examSessions = reconciledSessions
+        .filter((s) => s.examId === selectedExam.id)
+        .sort((a, b) => {
+          const aDone = a.status === 'completed' || a.status === 'timed_out' ? 1 : 0;
+          const bDone = b.status === 'completed' || b.status === 'timed_out' ? 1 : 0;
+          if (bDone !== aDone) return bDone - aDone;
+          if (b.score !== a.score) return b.score - a.score;
+          return new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime();
+        });
       const matchedSessionIds = new Set<string>();
 
       for (const st of students) {
-        const ses = examSessions.find((s) => {
+        const studentExamSessions = examSessions.filter((s) => {
           if (s.studentId === st.id) return true;
           const matched = findMatchingStudentForSession(s, [st]);
           return Boolean(matched);
         });
+        const ses = studentExamSessions[0];
         if (ses) {
-          matchedSessionIds.add(ses.id);
+          studentExamSessions.forEach((s) => matchedSessionIds.add(s.id));
         } else {
           if (!includeUntestedStudents) continue;
           // Jangan tampilkan siswa dari angkatan/kelas lain pada jadwal/laporan ujian angkatan berbeda

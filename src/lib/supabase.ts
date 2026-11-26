@@ -283,6 +283,8 @@ export function mapExamToRow(exam: ExamPackage) {
     passing_score: Number(exam.passingScore),
     show_explanation_after_submit: Boolean(exam.showExplanationAfterSubmit),
     min_half_duration_submit: Boolean(exam.minHalfDurationSubmitRequired),
+    allow_multiple_attempts: Boolean(exam.allowMultipleAttempts),
+    max_attempts: typeof exam.maxAttempts === 'number' ? Math.max(0, Math.floor(exam.maxAttempts)) : 0,
     instructions: exam.instructions,
     source_exam_id: exam.sourceExamId ?? null,
     bank_soal_name: exam.bankSoalName ?? null,
@@ -326,6 +328,11 @@ export function mapRowToExam(row: Record<string, unknown>): ExamPackage {
     passingScore: Number(row.passing_score ?? 75),
     showExplanationAfterSubmit: Boolean(row.show_explanation_after_submit ?? true),
     minHalfDurationSubmitRequired: Boolean(row.min_half_duration_submit ?? false),
+    allowMultipleAttempts: Boolean(row.allow_multiple_attempts ?? false),
+    maxAttempts:
+      row.max_attempts !== undefined && row.max_attempts !== null
+        ? Number(row.max_attempts)
+        : 0,
     instructions: Array.isArray(row.instructions)
       ? (row.instructions as string[])
       : [],
@@ -671,7 +678,9 @@ async function resilientUpsert(
     lastErr.message.toLowerCase().includes('end_time') ||
     lastErr.message.toLowerCase().includes('source_exam_id') ||
     lastErr.message.toLowerCase().includes('bank_soal_name') ||
-    lastErr.message.toLowerCase().includes('min_half_duration_submit')
+    lastErr.message.toLowerCase().includes('min_half_duration_submit') ||
+    lastErr.message.toLowerCase().includes('allow_multiple_attempts') ||
+    lastErr.message.toLowerCase().includes('max_attempts')
   ) {
     currentRows = currentRows.map((r) => {
       const copy = { ...r };
@@ -681,6 +690,8 @@ async function resilientUpsert(
       delete copy.source_exam_id;
       delete copy.bank_soal_name;
       delete copy.min_half_duration_submit;
+      delete copy.allow_multiple_attempts;
+      delete copy.max_attempts;
       return copy;
     });
     const { error: err4 } = await client.from(tableName).upsert(currentRows, { onConflict });
@@ -712,7 +723,38 @@ export type SupabaseConnectionState =
   | 'checking'
   | 'connected'
   | 'schema_missing'
+  | 'paused'
   | 'error';
+
+export type SupabaseErrorCategory =
+  | 'unconfigured'
+  | 'network_offline'
+  | 'timeout'
+  | 'project_paused'
+  | 'auth_error'
+  | 'schema_missing'
+  | 'server_error'
+  | 'unknown';
+
+export interface SupabaseDetailedCheckResult {
+  state: SupabaseConnectionState;
+  displayStatus:
+    | 'Terhubung'
+    | 'Gagal Terhubung'
+    | 'Menghubungkan...'
+    | 'Belum Dikonfigurasi'
+    | 'Proyek Dijeda'
+    | 'Tabel Belum Dibuat';
+  message: string;
+  latencyMs: number;
+  checkedAt: string;
+  errorCategory?: SupabaseErrorCategory;
+  errorDetails?: string;
+  suggestedAction?: string;
+  isPaused?: boolean;
+  httpStatus?: number;
+  tableNameUsed?: string;
+}
 
 export interface TableHealthStatus {
   tableName: string;
@@ -946,50 +988,342 @@ export const supabaseService = {
     };
   },
 
-  async checkConnection(): Promise<{
-    state: SupabaseConnectionState;
-    message: string;
-  }> {
-    if (!supabase) {
+  /**
+   * Melakukan pemeriksaan koneksi nyata ke database PostgreSQL Supabase.
+   * Mengukur latensi (ms), memvalidasi status kueri riil, dan mendeteksi:
+   * - Proyek dijeda (paused)
+   * - Gangguan jaringan / offline
+   * - Timeout
+   * - Kesalahan otentikasi / izin RLS
+   * - Tabel belum dibuat
+   */
+  async checkConnectionDetailed(options?: {
+    timeoutMs?: number;
+    customTable?: string;
+  }): Promise<SupabaseDetailedCheckResult> {
+    const nowIso = new Date().toISOString();
+
+    // 1. Cek koneksi fisik browser / internet
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       return {
-        state: 'unconfigured',
-        message:
-          'Variabel environment VITE_SUPABASE_URL dan VITE_SUPABASE_ANON_KEY belum diatur.',
+        state: 'error',
+        displayStatus: 'Gagal Terhubung',
+        message: 'Perangkat sedang luring (offline). Tidak ada koneksi internet terdeteksi.',
+        latencyMs: 0,
+        checkedAt: nowIso,
+        errorCategory: 'network_offline',
+        errorDetails: 'navigator.onLine bernilai false (koneksi jaringan terputus).',
+        suggestedAction:
+          'Pastikan perangkat terhubung ke jaringan internet (Wi-Fi atau data seluler) lalu klik "Coba Lagi".',
       };
     }
 
-    try {
-      const { error } = await supabase.from('classes').select('id').limit(1);
-      if (error) {
-        if (
-          error.code === '42P01' ||
-          error.message.toLowerCase().includes('does not exist') ||
-          error.message.toLowerCase().includes('schema cache')
-        ) {
-          return {
-            state: 'schema_missing',
-            message:
-              'Terhubung ke Supabase, namun tabel database belum dibuat. Jalankan skrip migrasi SQL terlebih dahulu.',
-          };
-        }
-        return {
-          state: 'error',
-          message: `Gagal mengakses tabel Supabase: ${error.message}`,
-        };
-      }
+    // 2. Cek apakah URL dan API key sudah terkonfigurasi
+    if (!isSupabaseConfigured() || !supabase) {
       return {
-        state: 'connected',
-        message: 'Terhubung aktif ke database PostgreSQL Supabase.',
-      };
-    } catch (err) {
-      return {
-        state: 'error',
+        state: 'unconfigured',
+        displayStatus: 'Belum Dikonfigurasi',
         message:
-          err instanceof Error
-            ? err.message
-            : 'Koneksi ke server Supabase gagal.',
+          'Variabel environment VITE_SUPABASE_URL dan VITE_SUPABASE_ANON_KEY belum diatur dengan benar.',
+        latencyMs: 0,
+        checkedAt: nowIso,
+        errorCategory: 'unconfigured',
+        errorDetails: 'URL atau Anon Key masih berupa placeholder default atau kosong.',
+        suggestedAction:
+          'Buka file .env dan isi VITE_SUPABASE_URL serta VITE_SUPABASE_ANON_KEY dengan kredensial proyek Supabase Anda.',
       };
     }
+
+    const timeoutMs = options?.timeoutMs ?? 8000;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const start = performance.now();
+    const targetTable = options?.customTable || 'app_settings';
+
+    try {
+      // 3. Eksekusi query database nyata (read-only, non-sensitif, 1 baris)
+      let queryRes = await supabase
+        .from(targetTable)
+        .select('id')
+        .limit(1)
+        .abortSignal(controller.signal);
+
+      // Jika tabel app_settings belum siap, fallback ke classes untuk verifikasi koneksi PostgreSQL
+      if (
+        queryRes.error &&
+        (queryRes.error.code === '42P01' ||
+          queryRes.error.message?.toLowerCase().includes('does not exist'))
+      ) {
+        const fallbackRes = await supabase
+          .from('classes')
+          .select('id')
+          .limit(1)
+          .abortSignal(controller.signal);
+        if (!fallbackRes.error) {
+          queryRes = fallbackRes;
+        }
+      }
+
+      clearTimeout(timer);
+      const latencyMs = Math.max(1, Math.round(performance.now() - start));
+      const resCheckedAt = new Date().toISOString();
+
+      const errMsg = (queryRes.error?.message || '').toLowerCase();
+      const errDetails = (queryRes.error?.details || '').toLowerCase();
+      const httpStatus = queryRes.status;
+
+      // 4. Deteksi apakah project Supabase berstatus Dijeda (Paused)
+      const isPaused =
+        httpStatus === 503 ||
+        httpStatus === 521 ||
+        httpStatus === 520 ||
+        errMsg.includes('paused') ||
+        errMsg.includes('inactive') ||
+        errMsg.includes('cloudflare') ||
+        errDetails.includes('paused') ||
+        errDetails.includes('inactive');
+
+      if (isPaused) {
+        return {
+          state: 'paused',
+          displayStatus: 'Proyek Dijeda',
+          message:
+            'Proyek Supabase berstatus dijeda (paused) oleh penyedia layanan karena tidak ada aktivitas.',
+          latencyMs,
+          checkedAt: resCheckedAt,
+          errorCategory: 'project_paused',
+          errorDetails: `Server mengembalikan HTTP ${httpStatus || 503}: Proyek dalam status paused/dijeda.`,
+          suggestedAction:
+            'Buka Supabase Dashboard resmi (https://supabase.com/dashboard) dan klik "Restore / Resume Project". Frontend aplikasi tidak dapat mengaktifkan proyek yang dijeda secara langsung tanpa izin administratif.',
+          isPaused: true,
+          httpStatus,
+          tableNameUsed: targetTable,
+        };
+      }
+
+      // 5. Deteksi kesalahan autentikasi / izin RLS
+      const isAuthError =
+        httpStatus === 401 ||
+        httpStatus === 403 ||
+        queryRes.error?.code === 'PGRST301' ||
+        errMsg.includes('jwt') ||
+        errMsg.includes('apikey') ||
+        errMsg.includes('permission denied') ||
+        errMsg.includes('unauthorized');
+
+      if (isAuthError) {
+        return {
+          state: 'error',
+          displayStatus: 'Gagal Terhubung',
+          message:
+            'Autentikasi Supabase ditolak. Kredensial anon key tidak valid atau izin akses dibatasi.',
+          latencyMs,
+          checkedAt: resCheckedAt,
+          errorCategory: 'auth_error',
+          errorDetails: queryRes.error?.message || `HTTP ${httpStatus}: Akses ditolak.`,
+          suggestedAction:
+            'Periksa nilai VITE_SUPABASE_ANON_KEY di file .env dan pastikan anon public key sesuai dengan Project Settings > API di Dashboard Supabase.',
+          httpStatus,
+          tableNameUsed: targetTable,
+        };
+      }
+
+      // 6. Deteksi tabel belum dibuat (Schema Missing)
+      const isMissingTable =
+        queryRes.error &&
+        (queryRes.error.code === '42P01' ||
+          errMsg.includes('does not exist') ||
+          errMsg.includes('schema cache'));
+
+      if (isMissingTable) {
+        return {
+          state: 'schema_missing',
+          displayStatus: 'Tabel Belum Dibuat',
+          message:
+            'Koneksi ke PostgreSQL Supabase berhasil, namun tabel database aplikasi belum dibuat.',
+          latencyMs,
+          checkedAt: resCheckedAt,
+          errorCategory: 'schema_missing',
+          errorDetails: queryRes.error?.message,
+          suggestedAction:
+            'Buka tab Database Supabase di menu Sistem dan klik "Buat & Perbaiki Tabel Otomatis" atau jalankan skrip migrasi SQL di Supabase SQL Editor.',
+          tableNameUsed: targetTable,
+        };
+      }
+
+      // 7. Kesalahan umum lainnya dari database
+      if (queryRes.error) {
+        return {
+          state: 'error',
+          displayStatus: 'Gagal Terhubung',
+          message: `Database Supabase mengembalikan galat: ${queryRes.error.message}`,
+          latencyMs,
+          checkedAt: resCheckedAt,
+          errorCategory: httpStatus && httpStatus >= 500 ? 'server_error' : 'unknown',
+          errorDetails: `Code: ${queryRes.error.code || 'ERR'} - ${queryRes.error.message}`,
+          suggestedAction:
+            'Periksa log database Supabase atau klik tombol "Coba Lagi" beberapa saat lagi.',
+          httpStatus,
+          tableNameUsed: targetTable,
+        };
+      }
+
+      // 8. Sukses terhubung dan query database nyata berhasil
+      return {
+        state: 'connected',
+        displayStatus: 'Terhubung',
+        message:
+          'Koneksi ke database PostgreSQL Supabase aktif dan berhasil merespons permintaan data riil.',
+        latencyMs,
+        checkedAt: resCheckedAt,
+        tableNameUsed: targetTable,
+      };
+    } catch (err: unknown) {
+      clearTimeout(timer);
+      const latencyMs = Math.max(1, Math.round(performance.now() - start));
+      const catchCheckedAt = new Date().toISOString();
+      const isAbort =
+        controller.signal.aborted ||
+        (err as { name?: string })?.name === 'AbortError';
+
+      if (isAbort) {
+        return {
+          state: 'error',
+          displayStatus: 'Gagal Terhubung',
+          message: `Waktu permintaan habis (timeout ${Math.round(timeoutMs / 1000)} detik). Server database tidak merespons.`,
+          latencyMs,
+          checkedAt: catchCheckedAt,
+          errorCategory: 'timeout',
+          errorDetails:
+            'Permintaan kueri dibatalkan oleh AbortController karena melebihi batas waktu maksimal.',
+          suggestedAction:
+            'Periksa stabilitas koneksi internet Anda atau periksa apakah server Supabase sedang mengalami lonjakan beban.',
+        };
+      }
+
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const errMsgLower = errMsg.toLowerCase();
+      const isOffline = typeof navigator !== 'undefined' && !navigator.onLine;
+      const isNetworkFail =
+        errMsgLower.includes('failed to fetch') ||
+        errMsgLower.includes('networkerror') ||
+        errMsgLower.includes('load failed');
+      const isPausedErr =
+        errMsgLower.includes('paused') ||
+        errMsgLower.includes('503') ||
+        errMsgLower.includes('521') ||
+        errMsgLower.includes('520');
+
+      if (isPausedErr) {
+        return {
+          state: 'paused',
+          displayStatus: 'Proyek Dijeda',
+          message: 'Proyek Supabase berstatus dijeda (paused).',
+          latencyMs,
+          checkedAt: catchCheckedAt,
+          errorCategory: 'project_paused',
+          errorDetails: errMsg,
+          suggestedAction:
+            'Buka Supabase Dashboard resmi (https://supabase.com/dashboard) untuk melanjutkan (resume) proyek database.',
+          isPaused: true,
+        };
+      }
+
+      if (isOffline || isNetworkFail) {
+        return {
+          state: 'error',
+          displayStatus: 'Gagal Terhubung',
+          message:
+            'Gagal terhubung ke server Supabase. Gangguan koneksi internet atau jaringan.',
+          latencyMs,
+          checkedAt: catchCheckedAt,
+          errorCategory: 'network_offline',
+          errorDetails: errMsg,
+          suggestedAction:
+            'Periksa sambungan internet, kabel LAN, atau Wi-Fi pada perangkat Anda lalu klik "Coba Lagi".',
+        };
+      }
+
+      return {
+        state: 'error',
+        displayStatus: 'Gagal Terhubung',
+        message: `Kesalahan koneksi Supabase: ${errMsg}`,
+        latencyMs,
+        checkedAt: catchCheckedAt,
+        errorCategory: 'unknown',
+        errorDetails: errMsg,
+        suggestedAction: 'Klik tombol "Coba Lagi" untuk mengulang pemeriksaan koneksi.',
+      };
+    }
+  },
+
+  /**
+   * Melakukan pemeriksaan koneksi dengan mekanisme retry bertahap (gradual/exponential backoff).
+   * Membatasi percobaan maksimal (default 3 kali) dan tidak melakukan retry tanpa batas.
+   */
+  async checkConnectionWithRetry(options?: {
+    maxAttempts?: number;
+    onAttempt?: (attempt: number, maxAttempts: number, nextDelayMs: number) => void;
+    signal?: AbortSignal;
+  }): Promise<SupabaseDetailedCheckResult> {
+    const maxAttempts = options?.maxAttempts ?? 3;
+    let lastResult: SupabaseDetailedCheckResult | null = null;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (options?.signal?.aborted) break;
+
+      lastResult = await this.checkConnectionDetailed();
+
+      // Jika sukses terhubung, langsung kembalikan hasil
+      if (lastResult.state === 'connected') {
+        return lastResult;
+      }
+
+      // Jika masalah bersifat permanen konfigurasi atau proyek dijeda, tidak perlu retry berulang
+      if (
+        lastResult.state === 'unconfigured' ||
+        lastResult.state === 'paused' ||
+        lastResult.state === 'schema_missing'
+      ) {
+        return lastResult;
+      }
+
+      // Jika bukan percobaan terakhir, tunggu jeda bertahap (1200ms, 2400ms)
+      if (attempt < maxAttempts) {
+        const nextDelayMs = attempt * 1200;
+        if (options?.onAttempt) {
+          options.onAttempt(attempt, maxAttempts, nextDelayMs);
+        }
+        await new Promise((resolve) => setTimeout(resolve, nextDelayMs));
+      }
+    }
+
+    return (
+      lastResult || {
+        state: 'error',
+        displayStatus: 'Gagal Terhubung',
+        message: 'Pemeriksaan koneksi gagal setelah beberapa kali percobaan.',
+        latencyMs: 0,
+        checkedAt: new Date().toISOString(),
+        errorCategory: 'unknown',
+      }
+    );
+  },
+
+  /**
+   * Kompatibilitas mundur untuk pemanggil checkConnection yang sudah ada.
+   */
+  async checkConnection(): Promise<{
+    state: SupabaseConnectionState;
+    message: string;
+    latencyMs?: number;
+  }> {
+    const detailed = await this.checkConnectionDetailed();
+    return {
+      state: detailed.state,
+      message: detailed.message,
+      latencyMs: detailed.latencyMs,
+    };
   },
 
   async fetchAllData(deletedRecords: DeletedRecordEntry[] = []): Promise<{
@@ -2639,6 +2973,8 @@ export const SUPABASE_TABLES_METADATA: SupabaseTableSchemaInfo[] = [
       { name: 'passing_score', type: 'NUMERIC(5,2)', constraints: 'DEFAULT 75', description: 'Kriteria Ketuntasan Minimal (KKM)' },
       { name: 'show_explanation_after_submit', type: 'BOOLEAN', constraints: 'DEFAULT TRUE', description: 'Opsi tampilkan pembahasan setelah selesai' },
       { name: 'min_half_duration_submit', type: 'BOOLEAN', constraints: 'DEFAULT FALSE', description: 'Aturan batas minimal 1/2 durasi pengerjaan wajib' },
+      { name: 'allow_multiple_attempts', type: 'BOOLEAN', constraints: 'DEFAULT FALSE', description: 'Izinkan siswa mengerjakan paket ujian beberapa kali (multi-attempt)' },
+      { name: 'max_attempts', type: 'INTEGER', constraints: 'DEFAULT 0', description: 'Batas maksimal pengerjaan per siswa (0 = tidak terbatas, >=1 = batas manual)' },
       { name: 'instructions', type: 'JSONB', constraints: "DEFAULT '[]'::jsonb", description: 'Daftar tata tertib dan petunjuk pengerjaan' },
       { name: 'source_exam_id', type: 'TEXT', constraints: 'NULLABLE (ID Paket Sumber / __TOPIC__)', description: 'ID paket ujian sumber apabila menggunakan kembali Bank Soal sebelumnya lintas jadwal' },
       { name: 'bank_soal_name', type: 'TEXT', constraints: 'NULLABLE', description: 'Nama Kelompok Bank Soal / Topik yang digunakan bersama oleh paket & jadwal ujian ini' },
@@ -2928,6 +3264,8 @@ CREATE TABLE IF NOT EXISTS public.exams (
   passing_score NUMERIC(5,2) NOT NULL DEFAULT 75,
   show_explanation_after_submit BOOLEAN NOT NULL DEFAULT TRUE,
   min_half_duration_submit BOOLEAN NOT NULL DEFAULT FALSE,
+  allow_multiple_attempts BOOLEAN NOT NULL DEFAULT FALSE,
+  max_attempts INTEGER NOT NULL DEFAULT 0,
   instructions JSONB NOT NULL DEFAULT '[]'::jsonb,
   source_exam_id TEXT,
   bank_soal_name TEXT,
@@ -2939,6 +3277,8 @@ ALTER TABLE public.exams ADD COLUMN IF NOT EXISTS exam_date TEXT;
 ALTER TABLE public.exams ADD COLUMN IF NOT EXISTS start_time TEXT;
 ALTER TABLE public.exams ADD COLUMN IF NOT EXISTS end_time TEXT;
 ALTER TABLE public.exams ADD COLUMN IF NOT EXISTS min_half_duration_submit BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE public.exams ADD COLUMN IF NOT EXISTS allow_multiple_attempts BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE public.exams ADD COLUMN IF NOT EXISTS max_attempts INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE public.exams ADD COLUMN IF NOT EXISTS source_exam_id TEXT;
 ALTER TABLE public.exams ADD COLUMN IF NOT EXISTS bank_soal_name TEXT;
 
